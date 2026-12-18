@@ -120,6 +120,21 @@ See [app.md](app.md) for full details on platforms and usage.
 make firmware
 ```
 
+The default image locks the root account and disables password-based SSH. To
+include an administrator key for that device's image, select a public key at
+build time:
+
+```bash
+ENCORE_ROOT_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/encore_ed25519.pub" make firmware
+# or
+./scripts/build/build_firmware.sh --ssh-key "$HOME/.ssh/encore_ed25519.pub"
+```
+
+Build one credentialed image per device or intentionally managed fleet. The
+builder installs only the public key and the private key stays on the
+administrator's computer. If no key is supplied, the image has no remote SSH
+login; use the USB dashboard for first boot and recovery.
+
 This runs in WSL and:
 1. Extracts the stock rootfs from 83_IMAGE
 2. Removes Cortana, Microsoft services, and bloat (~45MB stripped)
@@ -172,8 +187,8 @@ Then deploy `build/encore` to the device by either:
    as `/lsync/encore/encore_next` and promoted on the next boot.
 2. **SSH**: stage it manually, then reboot:
    ```bash
-   cat build/encore | ssh root@<device-ip> 'cat > /run/encore_next'
-   ssh root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync && reboot'
+   cat build/encore | ssh -i ~/.ssh/encore_ed25519 root@<device-ip> 'cat > /run/encore_next'
+   ssh -i ~/.ssh/encore_ed25519 root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync && reboot'
    ```
    (Upload to `/run` first; writing directly into `/lsync` over SSH can silently truncate.)
 
@@ -196,7 +211,7 @@ make test
 make verify
 ```
 
-This fails if the repository tracks a private key, a certificate or key file, a vendor PDF, a firmware image, a file over 2 MB, or a shell script with Windows line endings. It also looks for private-key blocks and common access-token formats in tracked text. Nothing needs to be set up for these checks, and CI runs them.
+This fails if the repository tracks a private key, a certificate or key file, a vendor PDF, a firmware image, a file over 2 MB, a shell script with Windows line endings, or the removed shared root/AP credential. It also runs the rootfs SSH hardening test and looks for private-key blocks and common access-token formats in tracked text. Nothing needs to be set up for these checks, and CI runs them.
 
 To check the whole commit history as well (file names, sizes, and private-key blocks), run:
 
@@ -214,12 +229,16 @@ For values only you know are private, such as your own WiFi name, put one patter
 |----------|---------|-------------|
 | `WORK` | `~/hkinvoke-build` | Firmware build working directory |
 | `STOCK_IMG` | `firmware/83_IMAGE_stock` | Path to stock image |
+| `ENCORE_ROOT_SSH_PUBLIC_KEY_FILE` | *unset* | OpenSSH public key to install for key-only root access |
 
 ### CLI Flags
 
 ```bash
 # Use different working directory
 ./scripts/build/build_firmware.sh --work /home/user/build
+
+# Install a public key for key-only administrator SSH
+./scripts/build/build_firmware.sh --ssh-key /home/user/.ssh/encore_ed25519.pub
 ```
 
 ## Modifying the Firmware

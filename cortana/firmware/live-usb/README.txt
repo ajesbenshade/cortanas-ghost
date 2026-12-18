@@ -67,12 +67,11 @@ PART 3 - Flash
 
 PART 4 - First boot of Encore
 -----------------------------
-  1. On a phone or laptop, join the Wi-Fi network named  Invoke-XXXX
-     (password: ridiculous).
-  2. A setup page opens. Give it your home Wi-Fi details.
+  1. Connect a USB cable and open http://10.55.55.1/.
+  2. Set a device-specific AP password and give it your home Wi-Fi details.
   3. Shut down Ubuntu, remove the stick, boot back into Windows.
-  4. Change the speaker's root password from the dashboard: the default
-     is the same on every Encore speaker.
+  4. Password-based root SSH is disabled. Shell access requires a public
+     key selected at firmware-build time.
 
 
 If something goes wrong

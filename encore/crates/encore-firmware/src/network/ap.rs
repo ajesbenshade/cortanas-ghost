@@ -2,16 +2,15 @@
 //!
 //! Monitors and manages the AP on the p2p0 interface. Default SSID is
 //! `Invoke-XXXX` where XXXX is the last 4 hex digits of the WiFi MAC.
-//! Primary: hostapd (WPA2). Fallback: Marvell uAP firmware mode (open).
+//! Primary and recovery: hostapd (WPA2).
 //!
 //! The Marvell mlan driver has two critical limitations:
 //! 1. Once hostapd is killed, nl80211 can't reinitialize (entropy + state).
 //! 2. Single-radio chip can't run AP on 2.4GHz while STA is on 5GHz —
 //!    the driver kills hostapd after ~35s when bands differ.
 //!
-//! When hostapd fails to restart, `uaputl.exe` can start the AP in
-//! firmware mode. WPA2 is not supported via uaputl on p2p0, so the
-//! fallback AP runs as an open network.
+//! Marvell's uaputl fallback cannot provide WPA2 on p2p0. It is therefore
+//! deliberately not used: a failed WPA2 start must fail closed.
 
 use anyhow::Result;
 use std::process::Command;
@@ -25,6 +24,7 @@ const LEASE_FILE: &str = "/tmp/dnsmasq-ap.leases";
 const UAPUTL: &str = "uaputl.exe";
 const DNSMASQ_CONF: &str = "/tmp/dnsmasq-ap.conf";
 const DNSMASQ_PID: &str = "/tmp/dnsmasq-ap.pid";
+const HOSTAPD_CONFIG_MARKER: &str = "# encore-protected-ap-v1";
 
 /// Track hostapd restart failures. After MAX_HOSTAPD_RETRIES, use uaputl.
 static HOSTAPD_FAILURES: AtomicU8 = AtomicU8::new(0);
@@ -194,9 +194,10 @@ fn ensure_ap_inner() -> Result<()> {
         // it exits early when Encore is running (we ARE Encore).
         info!("AP: starting hostapd (attempt {})", failures + 1);
 
-        let (ap_ssid, ap_pass) = read_ap_credentials();
+        let (ap_ssid, ap_pass) = read_ap_credentials()?;
         let config = format!(
-            "interface={iface}\n\
+            "{marker}\n\
+             interface={iface}\n\
              driver=nl80211\n\
              ssid={ssid}\n\
              hw_mode=g\n\
@@ -210,12 +211,13 @@ fn ensure_ap_inner() -> Result<()> {
              wpa_pairwise=CCMP\n\
              rsn_pairwise=CCMP\n",
             iface = AP_IFACE,
+            marker = HOSTAPD_CONFIG_MARKER,
             ssid = ap_ssid,
             pass = ap_pass,
         );
 
         std::fs::create_dir_all("/data/wifi").ok();
-        let _ = std::fs::write("/data/wifi/hostapd_ap.conf", &config);
+        write_hostapd_config("/data/wifi/hostapd_ap.conf", &config)?;
 
         let _ = Command::new("killall").arg("hostapd").output();
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -255,68 +257,23 @@ fn ensure_ap_inner() -> Result<()> {
         );
     }
 
-    // Fallback: Marvell uAP firmware mode
-    ensure_ap_uaputl()
+    // The only available fallback is fail-closed: Marvell uAP mode is open.
+    fail_closed_ap_start()
 }
 
-/// Start AP via Marvell uAP firmware mode (uaputl.exe).
-/// This bypasses hostapd entirely and uses the WiFi firmware's built-in AP.
-/// Limitation: WPA2 not supported on p2p0 via uaputl — runs as open network.
-fn ensure_ap_uaputl() -> Result<()> {
-    info!("AP: starting via uaputl (firmware mode, open network)");
-
-    // Reset the uAP to clean state
-    let _ = Command::new(UAPUTL)
-        .args(["-i", AP_IFACE, "sys_reset"])
-        .output();
-    std::thread::sleep(std::time::Duration::from_secs(1));
-
-    // Stop BSS if it auto-started after reset
+/// Fail closed when hostapd cannot start. The Marvell uAP fallback is open and
+/// would expose provisioning and administrative services without authentication.
+fn fail_closed_ap_start() -> Result<()> {
+    warn!("AP: refusing open-network uaputl fallback after hostapd failure");
     let _ = Command::new(UAPUTL)
         .args(["-i", AP_IFACE, "bss_stop"])
         .output();
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    // Configure SSID (use same default as hostapd path)
-    let ssid = default_ap_ssid();
-    let _ = Command::new(UAPUTL)
-        .args(["-i", AP_IFACE, "sys_cfg_ssid", &ssid])
-        .output();
-
-    // Start BSS (auto channel/rates from firmware)
-    let start_out = Command::new(UAPUTL)
-        .args(["-i", AP_IFACE, "bss_start"])
-        .output();
-
-    if let Ok(out) = &start_out {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains("successful") || text.contains("already started") {
-            info!("AP: uaputl BSS started");
-        } else {
-            warn!("AP: uaputl bss_start: {}", text.trim());
-        }
-    }
-
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
-    // Set IP
-    let _ = Command::new("ifconfig")
-        .args([AP_IFACE, AP_IP, "netmask", "255.255.255.0", "up"])
-        .status();
-
-    // Ensure dnsmasq is running for DHCP
-    ensure_dnsmasq();
-
-    if interface_has_ip(AP_IFACE, AP_IP) {
-        warn!("AP: running in uaputl mode (OPEN network — no WPA2)");
-        USING_UAPUTL.store(true, Ordering::Relaxed);
-        // uaputl uses firmware default (2.4GHz auto channel)
-        super::AP_FREQ_MHZ.store(2437, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    } else {
-        warn!("AP: uaputl fallback also failed");
-        Ok(())
-    }
+    let _ = Command::new("killall").arg("hostapd").output();
+    let _ = Command::new("ifconfig").args([AP_IFACE, "down"]).status();
+    USING_UAPUTL.store(false, Ordering::Relaxed);
+    Err(anyhow::anyhow!(
+        "WPA2 access point failed; open fallback is disabled"
+    ))
 }
 
 /// Ensure dnsmasq is running for AP DHCP.
@@ -397,8 +354,7 @@ fn start_ap_on_band_inner(sta_freq_mhz: u32) -> Result<()> {
         hw_mode, channel, sta_freq_mhz
     );
 
-    // Read AP credentials from config.toml or use defaults
-    let (ap_ssid, ap_pass) = read_ap_credentials();
+    let (ap_ssid, ap_pass) = read_ap_credentials()?;
 
     let ieee80211ac = if hw_mode == "a" {
         "ieee80211ac=1\n"
@@ -407,7 +363,8 @@ fn start_ap_on_band_inner(sta_freq_mhz: u32) -> Result<()> {
     };
 
     let config = format!(
-        "interface={iface}\n\
+        "{marker}\n\
+         interface={iface}\n\
          driver=nl80211\n\
          ssid={ssid}\n\
          hw_mode={hw_mode}\n\
@@ -422,6 +379,7 @@ fn start_ap_on_band_inner(sta_freq_mhz: u32) -> Result<()> {
          wpa_pairwise=CCMP\n\
          rsn_pairwise=CCMP\n",
         iface = AP_IFACE,
+        marker = HOSTAPD_CONFIG_MARKER,
         ssid = ap_ssid,
         hw_mode = hw_mode,
         channel = channel,
@@ -430,8 +388,7 @@ fn start_ap_on_band_inner(sta_freq_mhz: u32) -> Result<()> {
     );
 
     std::fs::create_dir_all("/data/wifi").ok();
-    std::fs::write("/data/wifi/hostapd_ap.conf", &config)
-        .map_err(|e| anyhow::anyhow!("failed to write hostapd config: {}", e))?;
+    write_hostapd_config("/data/wifi/hostapd_ap.conf", &config)?;
 
     // Kill existing hostapd
     let _ = Command::new("killall").arg("hostapd").output();
@@ -506,25 +463,52 @@ pub fn default_ap_ssid() -> String {
     }
 }
 
-/// Read AP SSID and password from `/lsync/encore/config.toml`, with defaults.
-fn read_ap_credentials() -> (String, String) {
-    let mut ssid = default_ap_ssid();
-    let mut pass = "ridiculous".to_string();
-    if let Ok(cfg) =
+/// Read explicitly configured AP credentials from `/lsync/encore/config.toml`.
+fn read_ap_credentials() -> Result<(String, String)> {
+    let cfg =
         encore_common::config::EncoreConfigFile::load(std::path::Path::new(super::CONFIG_PATH))
-    {
-        if let Some(s) = &cfg.network.ap_ssid {
-            if !s.is_empty() {
-                ssid = s.clone();
-            }
-        }
-        if let Some(p) = &cfg.network.ap_password {
-            if !p.is_empty() {
-                pass = p.clone();
-            }
-        }
+            .map_err(|e| anyhow::anyhow!("cannot load AP configuration: {e}"))?;
+    ap_credentials_from_config(&cfg)
+}
+
+fn ap_credentials_from_config(
+    cfg: &encore_common::config::EncoreConfigFile,
+) -> Result<(String, String)> {
+    let ssid = cfg
+        .network
+        .ap_ssid
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(default_ap_ssid);
+    if !encore_common::config::ap_ssid_is_valid(&ssid) {
+        return Err(anyhow::anyhow!(
+            "network.ap_ssid must be 1-32 ASCII characters"
+        ));
     }
-    (ssid, pass)
+    let pass = cfg
+        .network
+        .ap_password
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("network.ap_password is not configured"))?;
+
+    if !encore_common::config::ap_password_is_valid(pass) {
+        return Err(anyhow::anyhow!(
+            "network.ap_password must be 8-63 ASCII characters"
+        ));
+    }
+    Ok((ssid, pass.to_string()))
+}
+
+fn write_hostapd_config(path: &str, config: &str) -> Result<()> {
+    std::fs::write(path, config)
+        .map_err(|e| anyhow::anyhow!("failed to write hostapd config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// Stop AP by killing hostapd and AP's dnsmasq (via pidfile, not killall).
@@ -633,6 +617,41 @@ fn interface_has_ip(iface: &str, expected_ip: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encore_common::config::EncoreConfigFile;
+
+    #[test]
+    fn ap_credentials_require_explicit_password() {
+        let cfg = EncoreConfigFile::default();
+        assert!(ap_credentials_from_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn ap_credentials_accept_valid_explicit_password() {
+        let mut cfg = EncoreConfigFile::default();
+        cfg.network.ap_password = Some("device-specific-secret".into());
+        let (_, password) = ap_credentials_from_config(&cfg).unwrap();
+        assert_eq!(password, "device-specific-secret");
+    }
+
+    #[test]
+    fn ap_credentials_reject_invalid_passwords() {
+        let mut cfg = EncoreConfigFile::default();
+        for password in ["short", "contains\nlinebreak"] {
+            cfg.network.ap_password = Some(password.into());
+            assert!(ap_credentials_from_config(&cfg).is_err());
+        }
+
+        cfg.network.ap_password = Some("x".repeat(64));
+        assert!(ap_credentials_from_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn ap_credentials_reject_config_injection() {
+        let mut cfg = EncoreConfigFile::default();
+        cfg.network.ap_password = Some("valid-secret".into());
+        cfg.network.ap_ssid = Some("Invoke\nwpa=0".into());
+        assert!(ap_credentials_from_config(&cfg).is_err());
+    }
 
     #[test]
     fn tx_health_no_errors() {

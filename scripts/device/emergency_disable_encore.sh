@@ -21,7 +21,7 @@ echo ""
 ATTEMPT=0
 while true; do
     ATTEMPT=$((ATTEMPT + 1))
-    RESULT=$(sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" "$CMD" 2>/dev/null)
+    RESULT=$(ssh $SSH_OPTS root@"$IP" "$CMD" 2>/dev/null)
     if [ "$RESULT" = "DISABLED" ]; then
         echo ""
         echo "=== SUCCESS on attempt $ATTEMPT ==="
@@ -30,7 +30,7 @@ while true; do
         echo ""
         echo "Verifying..."
         sleep 1
-        sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" \
+        ssh $SSH_OPTS root@"$IP" \
             "ls -la /lsync/encore/disabled; cat /lsync/encore/boot_crashes; ps | grep -E 'encore|python|librespot' | grep -v grep" 2>/dev/null
         exit 0
     fi

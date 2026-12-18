@@ -520,7 +520,7 @@ pub fn update() {
                     dom::set_style(&sep, "padding-top", "8px");
                     dom::append(&el, &sep);
                     stat_row(&el, "AP SSID", ap_ssid);
-                    stat_row(&el, "AP Password", "ridiculous");
+                    stat_row(&el, "AP Security", "WPA2 (secret not exposed)");
                     stat_row(&el, "AP Clients", &ap_clients.to_string());
                 }
                 Some(NetworkState::Connecting { ssid }) => {
@@ -540,7 +540,7 @@ pub fn update() {
                 Some(NetworkState::ApMode { ssid, clients, .. }) => {
                     stat_row(&el, "Mode", "Access Point");
                     stat_row(&el, "SSID", ssid);
-                    stat_row(&el, "Password", "ridiculous");
+                    stat_row(&el, "Security", "WPA2 (secret not exposed)");
                     stat_row(&el, "Clients", &clients.to_string());
                 }
                 None => {

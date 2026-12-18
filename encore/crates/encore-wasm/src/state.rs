@@ -76,6 +76,8 @@ pub struct AppState {
     pub setup_step: u8,
     /// Setup is complete (config exists)
     pub setup_complete: bool,
+    /// Device name collected by the setup wizard before later steps replace it.
+    pub setup_device_name: String,
 
     // ── History for client-side delta computation ──
     pub cpu_history: VecDeque<u8>,
@@ -203,6 +205,7 @@ impl Default for AppState {
             eq_selected_band: None,
             setup_step: 0,
             setup_complete: false,
+            setup_device_name: "Cortana".into(),
             cpu_history: VecDeque::with_capacity(60),
             prev_cores: Vec::new(),
             prev_net: HashMap::new(),

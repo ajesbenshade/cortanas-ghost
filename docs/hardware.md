@@ -483,9 +483,9 @@ driver parameters, and firmware files.
 
 ### Access Point
 
-- SSID: `Invoke-XXXX` (last 4 hex of WiFi MAC, unique per device, WPA2 passphrase: `ridiculous`)
+- SSID: `Invoke-XXXX` (last 4 hex of WiFi MAC); WPA2 password is explicitly configured per device
 - Primary: `hostapd` on `p2p0` with band-matched channel (same band as STA connection)
-- Fallback: Marvell uAP firmware mode via `uaputl.exe` (open network, no WPA2 — emergency only)
+- Fallback: fail closed; the open Marvell uAP mode is not used
 - IP: 192.168.43.1/27, dnsmasq for DHCP + captive portal DNS redirect
 
 ## USB Network Gadget

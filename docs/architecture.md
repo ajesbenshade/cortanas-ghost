@@ -67,7 +67,7 @@ The Marvell 88W8887 wireless module (inside a Libre Wireless LS9AD combo module)
 
 Alongside WiFi and the AP, the device brings up a USB RNDIS network gadget at boot. `mount_partition.sh` backgrounds `rootfs/sbin/usb_gadget.sh`, which creates the `usb0` interface at 10.55.55.1 and runs a small DHCP server on that link (pool 10.55.55.10-50). Plugging a USB cable from the speaker's USB Mini-B port into a computer makes the speaker appear as a USB network adapter; on Windows it binds the built-in RNDIS driver automatically. The gadget advertises no gateway and no DNS, so plugging in does not disturb the computer's existing internet connection.
 
-Because it does not depend on the WiFi radio and comes up automatically, the gadget gives WiFi-independent access to SSH (`root@10.55.55.1`) and the dashboard (`http://10.55.55.1/`), and doubles as a recovery channel when WiFi or the AP is unavailable. `usb_gadget.sh` spawns `usb_gadget_monitor.sh`, which restarts the gadget if the link drops.
+Because it does not depend on the WiFi radio and comes up automatically, the gadget gives WiFi-independent access to the dashboard (`http://10.55.55.1/`) and optional key-only SSH, and doubles as a recovery channel when WiFi or the AP is unavailable. `usb_gadget.sh` spawns `usb_gadget_monitor.sh`, which restarts the gadget if the link drops.
 
 This relies on patched `g_ether`/RNDIS kernel modules (baked into the rootfs at `/usr/lib/usbgadget/`). The Marvell `mv_udc` controller stalls multi-packet bulk transfers, so the gadget MTU is fixed at 400 bytes to keep every frame in a single USB packet. This caps throughput (measured around 7 MB/s, enough for the dashboard, SSH, and OTA uploads) but keeps the link reliable.
 
@@ -80,7 +80,7 @@ The supervisor (`encore_supervisor.sh`) manages Encore's lifecycle:
 3. Releases watchdog to Encore (magic close)
 4. Runs primary binary (staged OTA → dev binary → rootfs binary)
 5. If primary crashes fast (<5 min) → quarantine it, try fallback (rootfs binary)
-6. If fallback also crashes fast → **safe mode** (supervisor pets watchdog, device stays alive for AP SSH recovery)
+6. If fallback also crashes fast → **safe mode** (supervisor pets watchdog, device stays alive for USB or configured key-only recovery)
 7. If Encore runs 5+ minutes → stable run, auto-restart on exit, promote staged OTA binary
 
 Safe mode keeps the device accessible via SSH so you can upload a new binary or investigate logs.

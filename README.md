@@ -271,11 +271,14 @@ assignments, and audio signal path.
 ```bash
 make download      # fetch the stock firmware image (required base, ~69 MB)
 make encore        # WASM dashboard + ARM binary
-make firmware      # full flashable image (Linux/WSL); also creates a TLS key pair in build/tls/
+make firmware      # full flashable image (Linux/WSL); password login is disabled
 make app           # optional: desktop app installer
 ```
 
-See [docs/build-guide.md](docs/build-guide.md) for prerequisites and details.
+To enable administrator shell access, pass an explicitly chosen public key to the build:
+`ENCORE_ROOT_SSH_PUBLIC_KEY_FILE=~/.ssh/encore_ed25519.pub make firmware`.
+Without a key, remote SSH is unavailable by default. See
+[docs/build-guide.md](docs/build-guide.md) for prerequisites and details.
 
 ### Flash
 
@@ -291,20 +294,23 @@ the air:
 
 ### First Boot
 
-1. Connect to the `Invoke-XXXX` WiFi network (password: `ridiculous`)
-2. The captive portal opens the setup wizard (or browse to `http://192.168.43.1`)
-3. Enter your WiFi credentials
-4. The speaker joins your network and appears at `http://encore.local`
+1. Connect the speaker over USB and open `http://10.55.55.1/`
+2. In the network settings, set a device-specific AP password
+3. Optionally enter your WiFi credentials
+4. After WiFi setup, the speaker appears at `http://encore.local`
+
+The firmware has no shared AP secret. WiFi AP mode remains disabled until a valid
+8-63 character `network.ap_password` is explicitly configured; the existing
+USB dashboard is the first-boot and recovery path.
 
 Alternatively, connect a USB cable from your computer to the speaker's USB Mini-B port. The
 speaker comes up as a USB network adapter at `10.55.55.1` with the dashboard at
-`http://10.55.55.1/` and SSH at `root@10.55.55.1`. This needs no WiFi and comes up at boot,
+`http://10.55.55.1/`, plus key-only SSH if a public key was installed at build time. This needs no WiFi and comes up at boot,
 so it also works as a recovery path when WiFi or the access point is down. See
 [docs/usb-access.md](docs/usb-access.md).
 
-Root SSH is available at the speaker's IP (user `root`, password `ridiculous`). The
-credentials are the same on every Encore device, so change the password if your network
-isn't trusted. See [SECURITY.md](.github/SECURITY.md).
+Root SSH never accepts a password. It is available only to the public key explicitly
+installed for that device's firmware image. See [SECURITY.md](.github/SECURITY.md).
 
 ### Going Back to Stock
 
