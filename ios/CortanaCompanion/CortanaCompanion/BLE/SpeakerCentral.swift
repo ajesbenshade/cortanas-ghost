@@ -98,6 +98,8 @@ final class SpeakerCentral: ObservableObject {
                 speakers = []
                 connection = .available
                 status = nil
+                networks = []
+                result = nil
                 scanningWiFi = false
                 provisioning = false
             }
@@ -112,6 +114,8 @@ final class SpeakerCentral: ObservableObject {
             connection = state
             if state == .available {
                 status = nil
+                networks = []
+                result = nil
                 scanningWiFi = false
                 provisioning = false
             }
@@ -158,6 +162,8 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     private var pendingSubscriptions = Set<CBUUID>()
     private var readQueue: [CBUUID] = []
     private var reading: CBUUID?
+    private enum ReadPhase { case disabling, reading, enabling }
+    private var readPhase: ReadPhase?
     private var readFrames = 0
     private var writes: [(CBCharacteristic, Data)] = []
     private var writing = false
@@ -211,6 +217,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         pendingSubscriptions.removeAll()
         readQueue.removeAll()
         reading = nil
+        readPhase = nil
         readFrames = 0
         writes.removeAll()
         writing = false
@@ -233,7 +240,14 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         guard let characteristic = characteristics[uuid] else { readNext(); return }
         reading = uuid
         readFrames = 0
-        peripheral.readValue(for: characteristic)
+        readPhase = .disabling
+        peripheral.setNotifyValue(false, for: characteristic)
+    }
+
+    private func finishRead(_ characteristic: CBCharacteristic, peripheral: CBPeripheral) {
+        assemblers[characteristic.uuid] = nil
+        readPhase = .enabling
+        peripheral.setNotifyValue(true, for: characteristic)
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -308,15 +322,34 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard current?.identifier == peripheral.identifier, pendingSubscriptions.contains(characteristic.uuid) else { return }
-        guard error == nil, characteristic.isNotifying else {
-            fail("Could not subscribe to speaker updates.", peripheral: peripheral)
-            return
-        }
-        pendingSubscriptions.remove(characteristic.uuid)
-        if pendingSubscriptions.isEmpty {
-            readQueue = [CortanaBLEUUIDs.status, CortanaBLEUUIDs.scan, CortanaBLEUUIDs.result]
-            readNext()
+        guard current?.identifier == peripheral.identifier else { return }
+        let uuid = characteristic.uuid
+        if pendingSubscriptions.contains(uuid) {
+            guard error == nil, characteristic.isNotifying else {
+                fail("Could not subscribe to speaker updates.", peripheral: peripheral)
+                return
+            }
+            pendingSubscriptions.remove(uuid)
+            if pendingSubscriptions.isEmpty {
+                readQueue = [CortanaBLEUUIDs.status, CortanaBLEUUIDs.scan, CortanaBLEUUIDs.result]
+                readNext()
+            }
+        } else if reading == uuid {
+            guard error == nil else {
+                fail("Could not configure speaker updates.", peripheral: peripheral)
+                return
+            }
+            if readPhase == .disabling && !characteristic.isNotifying {
+                assemblers[uuid] = nil
+                readPhase = .reading
+                peripheral.readValue(for: characteristic)
+            } else if readPhase == .enabling && characteristic.isNotifying {
+                reading = nil
+                readPhase = nil
+                readNext()
+            } else {
+                fail("Could not configure speaker updates.", peripheral: peripheral)
+            }
         }
     }
 
@@ -325,7 +358,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         let uuid = characteristic.uuid
         if error != nil || characteristic.value == nil {
             assemblers[uuid] = nil
-            if reading == uuid { reading = nil; readNext() }
+            if reading == uuid && readPhase == .reading { finishRead(characteristic, peripheral: peripheral) }
             emit(.error("Could not read a speaker update."))
             return
         }
@@ -334,7 +367,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         let message = assembler.receive(frame)
         assemblers[uuid] = assembler
         if let message = message { emit(.message(uuid, message)) }
-        if reading == uuid {
+        if reading == uuid && readPhase == .reading {
             readFrames += 1
             let bytes = [UInt8](frame)
             if bytes.count >= 3, bytes[0] == 0xC7, bytes[2] & 0x80 != 0, readFrames < 128 {
@@ -344,8 +377,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
                     assemblers[uuid] = nil
                     emit(.error("The speaker sent an incomplete response."))
                 }
-                reading = nil
-                readNext()
+                finishRead(characteristic, peripheral: peripheral)
             }
         }
     }
