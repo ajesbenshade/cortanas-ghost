@@ -611,11 +611,20 @@ async def airplay_now() -> dict:
 # (GET /api/music/command, a long poll). Firmware without it just answers 404.
 
 def _speaker() -> str:
+    # Prefer the address the voice link is actually connected to (written by
+    # satellite.py), which may be the LAN or the VPN address.
+    base = Path.home() / "invoke-bridge"
+    try:
+        connected = (base / "speaker-connected.txt").read_text().strip()
+        if connected and "," not in connected:
+            return connected
+    except OSError:
+        pass
     host = os.environ.get("SPEAKER_HOST", "")
     if host and host != "auto":
-        return host
+        return host.split(",")[0].strip()
     try:
-        return (Path.home() / "invoke-bridge" / "speaker.txt").read_text().strip()
+        return (base / "speaker.txt").read_text().strip().split(",")[0].strip()
     except OSError:
         return ""
 

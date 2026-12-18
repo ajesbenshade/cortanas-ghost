@@ -159,6 +159,27 @@ async def is_speaker(host: str, timeout: float) -> bool:
         writer.close()
 
 
+def split_hosts(value: str) -> list[str]:
+    """Split a comma-separated list of speaker addresses, keeping order."""
+    return list(dict.fromkeys(h.strip() for h in value.replace("\n", ",").split(",") if h.strip()))
+
+
+CONNECTED = os.path.join(os.path.dirname(LAST_SEEN), "speaker-connected.txt")
+
+
+def remember_connected(host: str) -> None:
+    """Record the address the voice link is actually connected to, so the
+    music service (a separate process) talks to the same address."""
+    try:
+        os.makedirs(os.path.dirname(CONNECTED), exist_ok=True)
+        tmp = CONNECTED + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(host)
+        os.replace(tmp, CONNECTED)
+    except OSError:
+        pass
+
+
 def local_subnets() -> list[str]:
     """First three octets of each private /24 this PC is on."""
     import socket
@@ -178,11 +199,21 @@ _last_sweep = -1000.0
 async def find_speaker() -> str:
     """Locate the speaker: the configured host, the last place it was seen, its
     usual names, then a sweep of the networks this PC is on."""
+    # SPEAKER_HOST may list several addresses separated by commas, e.g.
+    # "192.168.1.19,10.77.0.2" (LAN first, then the VPN address). The first one
+    # that answers as the speaker wins; if none answers, the first is returned
+    # so the normal retry loop keeps trying.
     if Cfg.speaker != "auto":
-        return Cfg.speaker
+        hosts = split_hosts(Cfg.speaker)
+        if len(hosts) <= 1:
+            return Cfg.speaker
+        for host in hosts:
+            if await is_speaker(host, 1.5):
+                return host
+        return hosts[0]
     known = []
     try:
-        known.append(open(LAST_SEEN).read().strip())
+        known += split_hosts(open(LAST_SEEN).read())
     except OSError:
         pass
     known += ["encore.local", "10.55.55.1", "192.168.43.1"]
@@ -241,6 +272,7 @@ async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         except OSError:
             pass
     Cfg.found = host
+    remember_connected(host)
     # Send each event as its own packet instead of letting the OS merge them.
     writer.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return reader, writer

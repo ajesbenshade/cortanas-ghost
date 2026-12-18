@@ -305,6 +305,12 @@ impl Subsystem for NetworkSubsystem {
             .as_ref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
+        let has_fallback = cfg
+            .network
+            .fallback_networks
+            .iter()
+            .any(|n| !n.ssid.is_empty());
+        let has_wifi = has_wifi || has_fallback;
         let mut wifi_password = cfg.network.wifi_password.clone().unwrap_or_default();
         let mut connecting_ticks: u16 = 0;
         // WiFi retry backoff: doubles after each failure, capped at 120 ticks (10 min).
@@ -377,7 +383,17 @@ impl Subsystem for NetworkSubsystem {
 
         // Determine initial state
         let mut state = if has_wifi {
-            let ssid = cfg.network.wifi_ssid.clone().unwrap_or_default();
+            let mut ssid = cfg.network.wifi_ssid.clone().unwrap_or_default();
+            if ssid.is_empty() {
+                if let Some(fb) = cfg
+                    .network
+                    .fallback_networks
+                    .iter()
+                    .find(|n| !n.ssid.is_empty())
+                {
+                    ssid = fb.ssid.clone();
+                }
+            }
             info!("Network: WiFi configured ({}), will connect", ssid);
             // Check if already connected (stock init may have done it)
             if let Some(ip) = read_interface_ip("wlan0") {
@@ -1202,7 +1218,7 @@ fn connect_wifi_blocking(
     dhcp_hostname: &str,
     ap_wanted: bool,
 ) -> WifiConnectResult {
-    connect_wifi_inner(ssid, password, dhcp_hostname, false, ap_wanted)
+    connect_wifi_inner(ssid, password, dhcp_hostname, false, ap_wanted, true)
 }
 
 /// User-initiated WiFi connection with pre-connect scan gate.
@@ -1212,7 +1228,7 @@ fn connect_wifi_user(
     dhcp_hostname: &str,
     ap_wanted: bool,
 ) -> WifiConnectResult {
-    connect_wifi_inner(ssid, password, dhcp_hostname, true, ap_wanted)
+    connect_wifi_inner(ssid, password, dhcp_hostname, true, ap_wanted, false)
 }
 
 fn connect_wifi_inner(
@@ -1221,6 +1237,7 @@ fn connect_wifi_inner(
     dhcp_hostname: &str,
     scan_first: bool,
     ap_wanted: bool,
+    allow_fallback: bool,
 ) -> WifiConnectResult {
     // Ensure wpa_supplicant is running
     if let Err(e) = wpa::ensure_running() {
@@ -1360,6 +1377,59 @@ fn connect_wifi_inner(
         }
     }
 
+    // Saved-network fallback: on automatic (boot/retry/recovery) connects, if
+    // the requested network is not visible but a saved fallback network is,
+    // join the fallback instead. The primary network is always preferred when
+    // it shows up in the scan. User-initiated connects (allow_fallback=false)
+    // always use exactly the network the user picked.
+    let mut chosen_ssid = ssid.to_string();
+    let mut chosen_password = password.to_string();
+    if allow_fallback {
+        let visible: Option<Vec<String>> = wpa
+            .scan_results()
+            .ok()
+            .map(|r| r.into_iter().map(|n| n.ssid).collect());
+        if let Some(visible) = visible {
+            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
+                CONFIG_PATH,
+            ))
+            .unwrap_or_default();
+            let primary = cfg.network.wifi_ssid.clone().unwrap_or_default();
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            if !primary.is_empty() {
+                candidates.push((
+                    primary.clone(),
+                    cfg.network.wifi_password.clone().unwrap_or_default(),
+                ));
+            }
+            if ssid != primary && !ssid.is_empty() {
+                candidates.push((ssid.to_string(), password.to_string()));
+            }
+            for fb in &cfg.network.fallback_networks {
+                if !fb.ssid.is_empty() && !candidates.iter().any(|(n, _)| *n == fb.ssid) {
+                    candidates.push((fb.ssid.clone(), fb.password.clone().unwrap_or_default()));
+                }
+            }
+            if candidates.len() > 1 {
+                if let Some((name, key)) = candidates
+                    .iter()
+                    .find(|(name, _)| visible.iter().any(|v| v == name))
+                {
+                    if *name != chosen_ssid {
+                        info!(
+                            "Network: '{}' not visible - using saved network '{}'",
+                            chosen_ssid, name
+                        );
+                    }
+                    chosen_ssid = name.clone();
+                    chosen_password = key.clone();
+                }
+            }
+        }
+    }
+    let ssid: &str = &chosen_ssid;
+    let password: &str = &chosen_password;
+
     if let Err(e) = wpa.connect_network(ssid, password, &freq_list) {
         warn!("Network: connect_network failed: {}", e);
         // radio_guard restores the AP on return.
@@ -1428,8 +1498,48 @@ fn connect_wifi_inner(
     let config_path = std::path::Path::new(CONFIG_PATH);
     let mut file_cfg =
         encore_common::config::EncoreConfigFile::load(config_path).unwrap_or_default();
-    file_cfg.network.wifi_ssid = Some(ssid.to_string());
-    file_cfg.network.wifi_password = Some(password.to_string());
+    let saved_primary = file_cfg.network.wifi_ssid.clone().unwrap_or_default();
+    let is_fallback = file_cfg
+        .network
+        .fallback_networks
+        .iter()
+        .any(|n| n.ssid == ssid);
+    if allow_fallback && is_fallback && ssid != saved_primary {
+        // Joined a saved fallback automatically: never overwrite the primary.
+        info!(
+            "Network: connected to saved fallback '{}' - keeping primary '{}' in config.toml",
+            ssid, saved_primary
+        );
+    } else {
+        if !allow_fallback
+            && !saved_primary.is_empty()
+            && saved_primary != ssid
+            && !file_cfg
+                .network
+                .fallback_networks
+                .iter()
+                .any(|n| n.ssid == saved_primary)
+        {
+            // User moved the speaker to a new network (e.g. via the setup AP):
+            // remember the previous primary as a fallback so it is not lost.
+            info!(
+                "Network: keeping previous network '{}' as a saved fallback",
+                saved_primary
+            );
+            file_cfg
+                .network
+                .fallback_networks
+                .push(encore_common::config::WifiNetwork {
+                    ssid: saved_primary.clone(),
+                    password: file_cfg.network.wifi_password.clone(),
+                });
+        }
+        // If the user picked a saved fallback, it becomes the primary; drop it
+        // from the fallback list so it is not listed twice.
+        file_cfg.network.fallback_networks.retain(|n| n.ssid != ssid);
+        file_cfg.network.wifi_ssid = Some(ssid.to_string());
+        file_cfg.network.wifi_password = Some(password.to_string());
+    }
     match file_cfg.save(config_path) {
         Ok(()) => {
             // Flush to NAND — yaffs2 may buffer writes

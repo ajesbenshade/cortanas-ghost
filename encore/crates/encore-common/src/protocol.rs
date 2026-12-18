@@ -1025,6 +1025,9 @@ impl EncoreConfig {
                     .clone()
                     .or_else(|| existing.network.wifi_password.clone()),
                 ap_keep_alive: self.ap_keep_alive,
+                // Config-file-only: the dashboard never sends fallback networks,
+                // so keep whatever config.toml already has.
+                fallback_networks: existing.network.fallback_networks.clone(),
                 ap_ssid: self.ap_ssid.clone(),
                 // Preserve on None, same reason as wifi_password/mqtt_password.
                 ap_password: self

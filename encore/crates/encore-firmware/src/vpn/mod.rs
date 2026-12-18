@@ -18,6 +18,18 @@ use std::os::unix::io::AsRawFd;
 use tracing::{error, info, warn};
 
 const TUN_DEVICE: &str = "/dev/net/tun";
+/// iptables locations to try, in order (the Invoke rootfs has it in /usr/sbin).
+const IPTABLES_BINS: [&str; 3] = ["/usr/sbin/iptables", "/sbin/iptables", "iptables"];
+
+/// Run `iptables <args>` with the first iptables binary that can be executed.
+fn iptables_output(args: &[&str]) -> Option<std::process::Output> {
+    for bin in IPTABLES_BINS {
+        if let Ok(out) = std::process::Command::new(bin).args(args).output() {
+            return Some(out);
+        }
+    }
+    None
+}
 const TUN_NAME: &str = "tun0";
 const TIMER_TICK_MS: u64 = 250;
 const DNS_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -33,6 +45,103 @@ pub struct VpnSubsystem {
 }
 
 impl VpnSubsystem {
+    async fn run_once(&mut self, ctx: &mut SubsystemContext) -> Result<()> {
+        // ── Validate config ──
+        let private_key_b64 = self
+            .config
+            .private_key
+            .as_deref()
+            .context("VPN: private_key not configured")?;
+        let address = self
+            .config
+            .address
+            .as_deref()
+            .context("VPN: address not configured")?
+            .to_string();
+        let peer_public_b64 = self
+            .config
+            .peer_public_key
+            .as_deref()
+            .context("VPN: peer_public_key not configured")?;
+        let endpoint_str = self
+            .config
+            .peer_endpoint
+            .as_deref()
+            .context("VPN: peer_endpoint not configured")?
+            .to_string();
+        let allowed_ips = self
+            .config
+            .peer_allowed_ips
+            .as_deref()
+            .unwrap_or("")
+            .to_string();
+        let keepalive = if self.config.persistent_keepalive > 0 {
+            Some(self.config.persistent_keepalive)
+        } else {
+            None
+        };
+
+        // ── Decode keys ──
+        let private_key_bytes = decode_key(private_key_b64)?;
+        let peer_public_bytes = decode_key(peer_public_b64)?;
+        let preshared_key = self
+            .config
+            .peer_preshared_key
+            .as_deref()
+            .map(decode_key)
+            .transpose()?;
+
+        // ── Resolve endpoint first (wait for network/DNS to be ready) ──
+        info!("VPN: resolving endpoint {}...", endpoint_str);
+        let endpoint = resolve_endpoint(&endpoint_str, ctx).await?;
+        info!("VPN: endpoint resolved to {}", endpoint);
+
+        // ── Create tunnel ──
+        info!("VPN: creating tunnel");
+
+        let private_key = boringtun::x25519::StaticSecret::from(private_key_bytes);
+        let peer_public = boringtun::x25519::PublicKey::from(peer_public_bytes);
+
+        let mut tunn = boringtun::noise::Tunn::new(
+            private_key,
+            peer_public,
+            preshared_key,
+            keepalive,
+            0,    // tunnel index
+            None, // rate limiter
+        );
+
+        // ── Create TUN device ──
+        // Clean up any stale tun0 from a previous crash
+        cleanup_tun();
+        let tun_fd = match create_tun().context("failed to create TUN device") {
+            Ok(fd) => fd,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        info!("VPN: TUN device {} created", TUN_NAME);
+
+        // From here on, always clean up TUN on exit
+        let result = self
+            .run_tunnel(
+                &mut tunn,
+                tun_fd,
+                &address,
+                &allowed_ips,
+                endpoint,
+                &endpoint_str,
+                ctx,
+            )
+            .await;
+
+        // ── Cleanup: always remove TUN interface ──
+        cleanup_tun();
+        info!("VPN: stopped");
+
+        result
+    }
+
     pub fn new(config: VpnConfig) -> Self {
         Self { config }
     }
@@ -69,6 +178,22 @@ fn create_tun() -> Result<std::os::unix::io::OwnedFd> {
     if ret < 0 {
         bail!(
             "TUNSETIFF ioctl failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    // tokio::io::unix::AsyncFd requires O_NONBLOCK; without it, the second
+    // read after the first packet blocks the entire Tokio task forever.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 {
+        bail!(
+            "fcntl(F_GETFL) on TUN failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
+        bail!(
+            "fcntl(F_SETFL, O_NONBLOCK) on TUN failed: {}",
             std::io::Error::last_os_error()
         );
     }
@@ -120,23 +245,37 @@ fn configure_tun(address: &str, allowed_ips: &str) -> Result<()> {
     // NAT: rewrite source IP of outbound tunnel packets to the VPN address.
     // Without this, packets keep their LAN source IP which the server rejects.
     let vpn_ip = address.split('/').next().unwrap_or(address);
-    let status = std::process::Command::new("/sbin/iptables")
-        .args([
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-o",
-            TUN_NAME,
-            "-j",
-            "SNAT",
-            "--to-source",
-            vpn_ip,
-        ])
-        .status()
-        .context("iptables SNAT rule failed")?;
-    if !status.success() {
-        warn!("VPN: iptables SNAT rule failed (NAT may not work)");
+    // The device ships iptables at /usr/sbin/iptables (not /sbin). SNAT is an
+    // optimization only: the TUN is addressed with the VPN IP, so packets
+    // already carry it as their source. Never fail the tunnel over SNAT.
+    let snat_args = [
+        "-t",
+        "nat",
+        "-A",
+        "POSTROUTING",
+        "-o",
+        TUN_NAME,
+        "-j",
+        "SNAT",
+        "--to-source",
+        vpn_ip,
+    ];
+    let mut snat_ok = false;
+    for bin in IPTABLES_BINS {
+        match std::process::Command::new(bin).args(snat_args).status() {
+            Ok(status) => {
+                if status.success() {
+                    snat_ok = true;
+                } else {
+                    warn!("VPN: {} SNAT rule failed (NAT may not work)", bin);
+                }
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    if !snat_ok {
+        info!("VPN: SNAT not applied (iptables unavailable or rule rejected); continuing");
     }
 
     Ok(())
@@ -144,12 +283,35 @@ fn configure_tun(address: &str, allowed_ips: &str) -> Result<()> {
 
 /// Remove the TUN interface and NAT rules (best-effort cleanup).
 fn cleanup_tun() {
-    let _ = std::process::Command::new("/sbin/iptables")
-        .args(["-t", "nat", "-F", "POSTROUTING"])
-        .status();
+    // Remove only Encore's own SNAT rule(s) on tun0. Flushing the whole
+    // POSTROUTING chain would also drop NAT rules owned by other services.
+    if let Some(out) = iptables_output(&["-t", "nat", "-S", "POSTROUTING"]) {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let on_tun = toks.windows(2).any(|w| w[0] == "-o" && w[1] == TUN_NAME);
+            if toks.first() == Some(&"-A") && on_tun {
+                let mut args: Vec<&str> = vec!["-t", "nat", "-D"];
+                args.extend_from_slice(&toks[1..]);
+                for bin in IPTABLES_BINS {
+                    if std::process::Command::new(bin).args(&args).status().is_ok() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let _ = std::process::Command::new("/sbin/ip")
         .args(["link", "delete", TUN_NAME])
         .status();
+}
+
+/// One DNS lookup of the peer endpoint (first resolved address).
+async fn lookup_endpoint(endpoint_str: &str) -> Option<std::net::SocketAddr> {
+    match tokio::net::lookup_host(endpoint_str).await {
+        Ok(mut addrs) => addrs.next(),
+        Err(_) => None,
+    }
 }
 
 /// Decode a base64 WireGuard key into a 32-byte array.
@@ -205,100 +367,33 @@ impl Subsystem for VpnSubsystem {
     }
 
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
-        // ── Validate config ──
-        let private_key_b64 = self
-            .config
-            .private_key
-            .as_deref()
-            .context("VPN: private_key not configured")?;
-        let address = self
-            .config
-            .address
-            .as_deref()
-            .context("VPN: address not configured")?
-            .to_string();
-        let peer_public_b64 = self
-            .config
-            .peer_public_key
-            .as_deref()
-            .context("VPN: peer_public_key not configured")?;
-        let endpoint_str = self
-            .config
-            .peer_endpoint
-            .as_deref()
-            .context("VPN: peer_endpoint not configured")?
-            .to_string();
-        let allowed_ips = self
-            .config
-            .peer_allowed_ips
-            .as_deref()
-            .unwrap_or("")
-            .to_string();
-        let keepalive = if self.config.persistent_keepalive > 0 {
-            Some(self.config.persistent_keepalive)
-        } else {
-            None
-        };
-
-        // ── Decode keys ──
-        let private_key_bytes = decode_key(private_key_b64)?;
-        let peer_public_bytes = decode_key(peer_public_b64)?;
-        let preshared_key = self
-            .config
-            .peer_preshared_key
-            .as_deref()
-            .map(decode_key)
-            .transpose()?;
-
-        // ── Resolve endpoint first (wait for network/DNS to be ready) ──
-        info!("VPN: resolving endpoint {}...", endpoint_str);
-        let endpoint = resolve_endpoint(&endpoint_str, &mut ctx).await?;
-        info!("VPN: endpoint resolved to {}", endpoint);
-
-        // ── Create tunnel ──
-        info!("VPN: creating tunnel");
-
-        let private_key = boringtun::x25519::StaticSecret::from(private_key_bytes);
-        let peer_public = boringtun::x25519::PublicKey::from(peer_public_bytes);
-
-        let mut tunn = boringtun::noise::Tunn::new(
-            private_key,
-            peer_public,
-            preshared_key,
-            keepalive,
-            0,    // tunnel index
-            None, // rate limiter
-        );
-
-        // ── Create TUN device ──
-        // Clean up any stale tun0 from a previous crash
-        cleanup_tun();
-        let tun_fd = match create_tun().context("failed to create TUN device") {
-            Ok(fd) => fd,
-            Err(e) => {
-                return Err(e);
+        // Keep trying forever with capped exponential backoff (5s .. 5min).
+        // Previously a failure (e.g. DNS not ready within 120s at a new
+        // location) bubbled up to the manager, which gave up after 3 restarts
+        // and left the VPN down until reboot.
+        let mut backoff = std::time::Duration::from_secs(5);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+        loop {
+            let started = tokio::time::Instant::now();
+            let result = self.run_once(&mut ctx).await;
+            match result {
+                Ok(()) => return Ok(()), // shutdown requested
+                Err(e) => {
+                    if started.elapsed() > std::time::Duration::from_secs(600) {
+                        backoff = std::time::Duration::from_secs(5);
+                    }
+                    warn!("VPN: {:#} - retrying in {}s", e, backoff.as_secs());
+                    cleanup_tun();
+                    tokio::select! {
+                        _ = ctx.shutdown.recv() => return Ok(()),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
             }
-        };
-        info!("VPN: TUN device {} created", TUN_NAME);
-
-        // From here on, always clean up TUN on exit
-        let result = self
-            .run_tunnel(
-                &mut tunn,
-                tun_fd,
-                &address,
-                &allowed_ips,
-                endpoint,
-                &mut ctx,
-            )
-            .await;
-
-        // ── Cleanup: always remove TUN interface ──
-        cleanup_tun();
-        info!("VPN: stopped");
-
-        result
+        }
     }
+
 }
 
 impl VpnSubsystem {
@@ -310,6 +405,7 @@ impl VpnSubsystem {
         address: &str,
         allowed_ips: &str,
         endpoint: std::net::SocketAddr,
+        endpoint_str: &str,
         ctx: &mut SubsystemContext,
     ) -> Result<()> {
         // ── Configure TUN ──
@@ -320,7 +416,11 @@ impl VpnSubsystem {
         let udp = UdpSocket::bind("0.0.0.0:0").context("UDP bind failed")?;
         udp.set_nonblocking(true)?;
         udp.connect(endpoint)?;
-        let udp = tokio::net::UdpSocket::from_std(udp)?;
+        let mut udp = tokio::net::UdpSocket::from_std(udp)?;
+        let mut endpoint = endpoint;
+        let mut reresolve = tokio::time::interval(std::time::Duration::from_secs(60));
+        reresolve.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        reresolve.tick().await; // first tick completes immediately
         info!("VPN: UDP socket bound, endpoint {}", endpoint);
 
         // ── Wrap TUN fd for async I/O ──
@@ -350,6 +450,39 @@ impl VpnSubsystem {
 
         loop {
             tokio::select! {
+                // ── Periodic DNS re-check of the peer endpoint ──
+                _ = reresolve.tick() => {
+                    let mut endpoint_changed = false;
+                    if let Some(new_ep) = lookup_endpoint(endpoint_str).await {
+                        if new_ep != endpoint {
+                            info!("VPN: endpoint {} moved {} -> {}", endpoint_str, endpoint, new_ep);
+                            endpoint = new_ep;
+                            endpoint_changed = true;
+                        }
+                    }
+                    // If the address changed, re-bind the UDP socket (a fresh
+                    // socket also picks up the current route after a Wi-Fi
+                    // switch) and re-handshake with the new address.
+                    if endpoint_changed {
+                    match UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+                        s.set_nonblocking(true)?;
+                        s.connect(endpoint)?;
+                        tokio::net::UdpSocket::from_std(s)
+                    }) {
+                        Ok(new_udp) => {
+                            udp = new_udp;
+                            let mut hb = vec![0u8; 148];
+                            if let boringtun::noise::TunnResult::WriteToNetwork(data) =
+                                tunn.format_handshake_initiation(&mut hb, false)
+                            {
+                                let _ = udp.send(data).await;
+                            }
+                        }
+                        Err(e) => warn!("VPN: UDP rebind failed: {}", e),
+                    }
+                    }
+                }
+
                 // ── Shutdown signal ──
                 _ = ctx.shutdown.recv() => {
                     info!("VPN: shutdown signal received");
@@ -368,6 +501,11 @@ impl VpnSubsystem {
                                 result = tunn.decapsulate(None, &[], &mut dst_buf);
                             }
                             boringtun::noise::TunnResult::Done => break,
+                            boringtun::noise::TunnResult::Err(
+                                boringtun::noise::errors::WireGuardError::ConnectionExpired,
+                            ) => {
+                                bail!("tunnel connection expired");
+                            }
                             boringtun::noise::TunnResult::Err(e) => {
                                 warn!("VPN: timer error: {:?}", e);
                                 break;
@@ -431,41 +569,44 @@ impl VpnSubsystem {
                 result = tun_async.readable() => {
                     match result {
                         Ok(mut guard) => {
-                            match guard.try_io(|inner| {
-                                let fd = inner.as_raw_fd();
-                                let ret = unsafe {
-                                    libc::read(fd, tun_buf.as_mut_ptr() as *mut _, tun_buf.len())
-                                };
-                                if ret < 0 {
-                                    Err(std::io::Error::last_os_error())
-                                } else {
-                                    Ok(ret as usize)
-                                }
-                            }) {
-                                Ok(Ok(n)) if n > 0 => {
-                                    ctx.health.inc_msg();
-                                    match tunn.encapsulate(&tun_buf[..n], &mut dst_buf) {
-                                        boringtun::noise::TunnResult::WriteToNetwork(data) => {
-                                            if let Err(e) = udp.send(data).await {
-                                                warn!("VPN: encap send failed: {}", e);
+                            for _ in 0..64 {
+                                match guard.try_io(|inner| {
+                                    let fd = inner.as_raw_fd();
+                                    let ret = unsafe {
+                                        libc::read(fd, tun_buf.as_mut_ptr() as *mut _, tun_buf.len())
+                                    };
+                                    if ret < 0 {
+                                        Err(std::io::Error::last_os_error())
+                                    } else {
+                                        Ok(ret as usize)
+                                    }
+                                }) {
+                                    Ok(Ok(n)) if n > 0 => {
+                                        ctx.health.inc_msg();
+                                        match tunn.encapsulate(&tun_buf[..n], &mut dst_buf) {
+                                            boringtun::noise::TunnResult::WriteToNetwork(data) => {
+                                                if let Err(e) = udp.send(data).await {
+                                                    warn!("VPN: encap send failed: {}", e);
+                                                }
                                             }
+                                            boringtun::noise::TunnResult::Err(e) => {
+                                                warn!("VPN: encapsulate error: {:?}", e);
+                                            }
+                                            boringtun::noise::TunnResult::Done => {
+                                                // Tunnel not ready yet, packet dropped
+                                            }
+                                            _ => {}
                                         }
-                                        boringtun::noise::TunnResult::Err(e) => {
-                                            warn!("VPN: encapsulate error: {:?}", e);
-                                        }
-                                        boringtun::noise::TunnResult::Done => {
-                                            // Tunnel not ready yet, packet dropped
-                                        }
-                                        _ => {}
                                     }
-                                }
-                                Ok(Ok(_)) => {} // zero-length read
-                                Ok(Err(e)) => {
-                                    if e.kind() != std::io::ErrorKind::WouldBlock {
-                                        warn!("VPN: TUN read error: {}", e);
+                                    Ok(Ok(_)) => break, // zero-length read
+                                    Ok(Err(e)) => {
+                                        if e.kind() != std::io::ErrorKind::WouldBlock {
+                                            warn!("VPN: TUN read error: {}", e);
+                                        }
+                                        break;
                                     }
+                                    Err(_would_block) => break, // AsyncFd readiness cleared
                                 }
-                                Err(_would_block) => {} // AsyncFd not ready
                             }
                         }
                         Err(e) => {

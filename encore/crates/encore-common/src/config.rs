@@ -356,12 +356,25 @@ pub struct WyomingConfig {
     pub server_port: Option<u16>,
 }
 
+/// One saved Wi-Fi network.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetworkConfig {
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
     #[serde(default = "default_true", alias = "ap_fallback")]
     pub ap_keep_alive: bool,
+    /// Extra saved Wi-Fi networks (e.g. an iPhone Personal Hotspot) used
+    /// automatically when the primary `wifi_ssid` is not in range. The primary
+    /// is always preferred when visible. Config-file-only for now.
+    #[serde(default)]
+    pub fallback_networks: Vec<WifiNetwork>,
     /// Custom AP SSID override. If unset, defaults to `Invoke-XXXX` (MAC-based).
     pub ap_ssid: Option<String>,
     /// Custom AP password override. If unset, defaults to `ridiculous`.
