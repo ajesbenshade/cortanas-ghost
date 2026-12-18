@@ -668,7 +668,10 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── Network audio input (music over Wi-Fi) ──
-        mgr.start(Box::new(netaudio::NetAudioSubsystem::new(netaudio_slot, None)));
+        let mut netaudio_sub = netaudio::NetAudioSubsystem::new(netaudio_slot, None);
+        // Network music counts as a local audio source for multi-speaker groups.
+        netaudio_sub.set_group_tx(group_cmd_tx.clone());
+        mgr.start(Box::new(netaudio_sub));
 
         // Voice session task — wake word detection + session state machine
         {

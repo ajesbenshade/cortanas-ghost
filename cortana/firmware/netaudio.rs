@@ -15,6 +15,7 @@ use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use encore_common::protocol::SubsystemState;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tracing::{info, warn};
@@ -28,11 +29,30 @@ const IDLE_AFTER: Duration = Duration::from_secs(2);
 pub struct NetAudioSubsystem {
     port: u16,
     slot: Arc<MixerSlot>,
+    /// Group subsystem: told when this input starts and stops playing, so
+    /// network music (Apple Music / AirPlay) elects a leader and is synced to
+    /// group peers, the same way Spotify and Bluetooth are.
+    group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
 }
 
 impl NetAudioSubsystem {
     pub fn new(slot: Arc<MixerSlot>, port: Option<u16>) -> Self {
-        Self { port: port.unwrap_or(DEFAULT_PORT), slot }
+        Self { port: port.unwrap_or(DEFAULT_PORT), slot, group_cmd_tx: None }
+    }
+
+    pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
+        self.group_cmd_tx = Some(tx);
+    }
+
+    fn notify_group(&self, playing: bool) {
+        if let Some(ref tx) = self.group_cmd_tx {
+            let cmd = if playing {
+                crate::group::GroupCmd::LocalAudioStarted { source: "netaudio".into() }
+            } else {
+                crate::group::GroupCmd::LocalAudioStopped { source: "netaudio".into() }
+            };
+            let _ = tx.try_send(cmd);
+        }
     }
 
     /// Serve one sender until it disconnects. Returns Ok(true) on shutdown.
@@ -57,6 +77,8 @@ impl NetAudioSubsystem {
                     if playing {
                         self.drain().await;
                         playing = false;
+                        crate::music::set_streaming(false);
+                        self.notify_group(false);
                         info!("NetAudio: idle");
                     }
                     continue;
@@ -70,9 +92,11 @@ impl NetAudioSubsystem {
             };
             carry.extend_from_slice(&buf[..n]);
             let usable = carry.len() / 4 * 4; // whole stereo frames only
+            // Music source volume (dashboard slider), applied in 24.8 fixed point.
+            let gain = crate::music::VOLUME.load(std::sync::atomic::Ordering::Relaxed) as i64 * 256 / 100;
             let samples: Vec<i32> = carry[..usable]
                 .chunks_exact(2)
-                .map(|c| (i16::from_le_bytes([c[0], c[1]]) as i32) << 16)
+                .map(|c| (((i16::from_le_bytes([c[0], c[1]]) as i64) << 16) * gain >> 8) as i32)
                 .collect();
             carry.drain(..usable);
 
@@ -82,6 +106,8 @@ impl NetAudioSubsystem {
                 if !playing && self.slot.available() >= PREBUFFER {
                     self.slot.set_active(true);
                     playing = true;
+                    crate::music::set_streaming(true);
+                    self.notify_group(true);
                     info!("NetAudio: playing");
                 }
                 if off < samples.len() {
@@ -90,6 +116,8 @@ impl NetAudioSubsystem {
                     if !playing {
                         self.slot.set_active(true);
                         playing = true;
+                        crate::music::set_streaming(true);
+                        self.notify_group(true);
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -97,6 +125,8 @@ impl NetAudioSubsystem {
         }
         if playing {
             self.drain().await;
+            crate::music::set_streaming(false);
+            self.notify_group(false);
         }
         Ok(false)
     }

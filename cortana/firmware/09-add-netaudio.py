@@ -24,7 +24,10 @@ edits = [
     (
         "        // Voice session task — wake word detection + session state machine\n",
         "        // ── Network audio input (music over Wi-Fi) ──\n"
-        "        mgr.start(Box::new(netaudio::NetAudioSubsystem::new(netaudio_slot, None)));\n\n"
+        "        let mut netaudio_sub = netaudio::NetAudioSubsystem::new(netaudio_slot, None);\n"
+        "        // Network music counts as a local audio source for multi-speaker groups.\n"
+        "        netaudio_sub.set_group_tx(group_cmd_tx.clone());\n"
+        "        mgr.start(Box::new(netaudio_sub));\n\n"
         "        // Voice session task — wake word detection + session state machine\n",
     ),
 ]
