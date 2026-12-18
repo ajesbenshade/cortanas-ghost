@@ -919,6 +919,23 @@ async fn main() -> anyhow::Result<()> {
                             let old_mesh_enabled = existing.bluetooth.mesh_enabled;
                             let mesh_enabled = config.bluetooth_mesh_enabled;
                             let cfg = config.to_file_merge(&existing);
+                            if cfg
+                                .network
+                                .ap_password
+                                .as_deref()
+                                .is_some_and(|password| {
+                                    !encore_common::config::ap_password_is_valid(password)
+                                })
+                            {
+                                warn!("ClientMsg: invalid AP password rejected");
+                                continue;
+                            }
+                            if cfg.network.ap_ssid.as_deref().is_some_and(|ssid| {
+                                !encore_common::config::ap_ssid_is_valid(ssid)
+                            }) {
+                                warn!("ClientMsg: invalid AP SSID rejected");
+                                continue;
+                            }
                             if let Err(e) = cfg.save(config_path) {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {

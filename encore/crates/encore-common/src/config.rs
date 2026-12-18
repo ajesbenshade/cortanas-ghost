@@ -364,8 +364,20 @@ pub struct NetworkConfig {
     pub ap_keep_alive: bool,
     /// Custom AP SSID override. If unset, defaults to `Invoke-XXXX` (MAC-based).
     pub ap_ssid: Option<String>,
-    /// Custom AP password override. If unset, defaults to `ridiculous`.
+    /// AP password. It must be explicitly configured before WiFi AP mode starts.
     pub ap_password: Option<String>,
+}
+
+pub fn ap_password_is_valid(password: &str) -> bool {
+    (8..=63).contains(&password.len())
+        && password.is_ascii()
+        && !password.chars().any(|c| c == '\n' || c == '\r')
+}
+
+pub fn ap_ssid_is_valid(ssid: &str) -> bool {
+    (1..=32).contains(&ssid.len())
+        && ssid.is_ascii()
+        && !ssid.chars().any(|c| c == '\n' || c == '\r')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -897,6 +909,19 @@ ap_keep_alive = false
 "#;
         let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
         assert!(!cfg.network.ap_keep_alive);
+    }
+
+    #[test]
+    fn ap_credential_validation_matches_hostapd_limits() {
+        assert!(ap_password_is_valid("valid-device-secret"));
+        assert!(!ap_password_is_valid("short"));
+        assert!(!ap_password_is_valid("line\nbreak"));
+        assert!(!ap_password_is_valid(&"x".repeat(64)));
+
+        assert!(ap_ssid_is_valid("Invoke-A1B2"));
+        assert!(!ap_ssid_is_valid(""));
+        assert!(!ap_ssid_is_valid("Invoke\nwpa=0"));
+        assert!(!ap_ssid_is_valid(&"x".repeat(33)));
     }
 
     #[test]

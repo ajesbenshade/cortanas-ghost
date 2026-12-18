@@ -87,6 +87,18 @@ pub fn render(container: &web_sys::Element) {
                 cfg.wifi_password.as_deref().unwrap_or(""),
                 "",
             ),
+            TextField::create(
+                "cfg-ap-ssid",
+                "AP SSID",
+                cfg.ap_ssid.as_deref().unwrap_or(""),
+                "Default: Invoke-XXXX",
+            ),
+            TextField::password(
+                "cfg-ap-pass",
+                "AP Password",
+                "",
+                "Device-specific secret (8-63 characters)",
+            ),
             field_toggle("cfg-ap-keep-alive", "Keep AP Alive", cfg.ap_keep_alive),
         ],
     );
@@ -369,8 +381,22 @@ fn save_config() {
             }
         },
         ap_keep_alive: get_checkbox("cfg-ap-keep-alive"),
-        ap_ssid: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_ssid.clone())),
-        ap_password: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_password.clone())),
+        ap_ssid: {
+            let v = get_input_value("cfg-ap-ssid");
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+        },
+        ap_password: {
+            let v = get_input_value("cfg-ap-pass");
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+        },
         vpn_enabled: get_checkbox("cfg-vpn-en"),
         vpn_private_key: {
             let v = get_input_value("cfg-vpn-key");
@@ -444,6 +470,23 @@ fn save_config() {
         }),
         debug_mode: get_input_value("cfg-debug-mode"),
     };
+
+    if config
+        .ap_password
+        .as_deref()
+        .is_some_and(|password| !encore_common::config::ap_password_is_valid(password))
+    {
+        crate::components::toast::error("AP password must be 8-63 ASCII characters");
+        return;
+    }
+    if config
+        .ap_ssid
+        .as_deref()
+        .is_some_and(|ssid| !encore_common::config::ap_ssid_is_valid(ssid))
+    {
+        crate::components::toast::error("AP SSID must be 1-32 ASCII characters");
+        return;
+    }
 
     crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(config)));
     crate::components::toast::success("Configuration saved");

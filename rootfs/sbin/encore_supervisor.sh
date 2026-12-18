@@ -8,7 +8,7 @@
 # Flow:
 #   1. Run primary (/lsync/encore/encore or /usr/bin/encore)
 #   2. If primary crashes fast (< 5 min): quarantine it, try fallback
-#   3. If fallback also crashes fast: safe mode (SSH recovery)
+#   3. If fallback also crashes fast: safe mode (USB/key-only recovery)
 #   4. Stable runs (5+ min) restart automatically — not counted as crashes
 #
 # Quarantine: bad binaries on /lsync are renamed to .bad so they aren't
@@ -21,7 +21,7 @@
 # Watchdog handoff:
 #   - Supervisor owns watchdog between Encore runs (prevents reboot during restart)
 #   - Encore owns watchdog while running (hang detection: if Encore stops petting, reboot)
-#   - Safe mode: supervisor pets forever (device stays alive for SSH)
+#   - Safe mode: supervisor pets forever (device stays alive for recovery)
 #
 # Manual controls:
 #   Disable Encore:  touch /lsync/encore/disabled  (then reboot)
@@ -107,7 +107,7 @@ quarantine() {
 open_watchdog
 [ "$WDT" = "1" ] && echo "supervisor: watchdog open" || echo "supervisor: /dev/watchdog not available"
 
-# ── 2. Brief safety delay (SSH window for emergency disable) ──
+# ── 2. Brief safety delay (key-only SSH window for emergency disable) ──
 echo "supervisor: safety delay 5s"
 pet_watchdog; sleep 5; pet_watchdog
 
@@ -139,10 +139,11 @@ else
     fi
 fi
 
-# ── 7. Safe mode — keep device alive for SSH recovery ──
+# ── 7. Safe mode — keep device alive for recovery ──
 echo "supervisor: safe mode"
-# Ensure AP is running — Encore may have stopped it. Restart it for SSH access.
-echo "supervisor: restarting AP for SSH recovery access"
+# Restart the AP only when Encore previously wrote valid WPA2 credentials.
+# Otherwise start_ap.sh fails closed and USB remains available for recovery.
+echo "supervisor: restarting configured AP for recovery access"
 /sbin/start_ap.sh >/tmp/supervisor_ap.log 2>&1 &
 echo "supervisor: upload /lsync/encore/encore_next and reboot to recover"
 echo "supervisor: or rm /lsync/encore/encore.bad and reboot to retry"

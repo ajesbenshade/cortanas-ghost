@@ -124,10 +124,11 @@ Environment variables, set in the service files:
 
 ## Security
 
-- Encore's root password is the same on every speaker. Change it.
+- Encore disables root password SSH. Shell access requires an explicitly installed
+  public key; the USB dashboard is available for first-boot and recovery.
 - The speaker's dashboard and API have no login. Keep the speaker on a network
   you trust.
-- When the speaker loses Wi-Fi it may briefly start an open setup hotspot.
+- WiFi AP mode requires an explicitly configured device-specific WPA2 secret.
 
 ## Credits and trademarks
 

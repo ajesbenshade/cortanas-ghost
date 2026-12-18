@@ -41,6 +41,7 @@ problem() { echo "FAIL: $*"; fail=1; }
 BAD_NAMES='(\.(pem|key|p12|pfx|jks|keystore|pdf|ldr|squashfs|img)$|(^|/)83_IMAGE)'
 KEY_BLOCK='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----'
 TOKENS='(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{32,}|AIza[0-9A-Za-z_-]{35})'
+SHARED_ROOT='(ridiculous|ENCORE_SSH_PASS|sshpass -p)'
 SELF=':(exclude)scripts/verify.sh'
 
 report() {
@@ -60,6 +61,8 @@ report "private key block in:" \
     "$(git grep -I -l -E -e "$KEY_BLOCK" -- . "$SELF" || true)"
 report "something that looks like an access token in:" \
     "$(git grep -I -l -E -e "$TOKENS" -- . "$SELF" || true)"
+report "shared root/AP credential reference in:" \
+    "$(git grep -I -l -E -e "$SHARED_ROOT" -- . "$SELF" || true)"
 
 echo "=== Large tracked files (over $MAX_BYTES bytes) ==="
 report "oversized tracked files (size, path):" \
@@ -71,6 +74,9 @@ report "oversized tracked files (size, path):" \
 echo "=== Line endings in shell scripts ==="
 report "shell scripts with CRLF line endings in the index:" \
     "$(git ls-files --eol -- '*.sh' 'rootfs/etc/init.d/*' | grep -E '^i/(crlf|mixed)' | cut -f2 || true)"
+
+echo "=== Rootfs SSH hardening behavior ==="
+bash scripts/build/test_secure_rootfs_ssh.sh || problem "rootfs SSH hardening test failed"
 
 if [ "$HISTORY" = 1 ]; then
     echo "=== History ($REFS) ==="

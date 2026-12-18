@@ -26,7 +26,7 @@ else
 fi
 '
 
-RESULT=$(sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" "$CMD" 2>&1)
+RESULT=$(ssh $SSH_OPTS root@"$IP" "$CMD" 2>&1)
 RC=$?
 
 if [ $RC -ne 0 ]; then

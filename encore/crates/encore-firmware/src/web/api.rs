@@ -25,7 +25,7 @@ pub async fn setup_handler() -> Json<Value> {
 }
 
 /// POST /api/setup/complete — finalize first-boot setup.
-/// Creates the config file with device name and AP keep-alive preference.
+/// Creates the config file with device name and protected AP credentials.
 pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
     let device_name = body
         .get("device_name")
@@ -36,6 +36,17 @@ pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Jso
         .get("ap_keep_alive")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let ap_password = match body.get("ap_password").and_then(|v| v.as_str()) {
+        Some(password) if encore_common::config::ap_password_is_valid(password) => {
+            password.to_string()
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ap_password must be 8-63 ASCII characters" })),
+            );
+        }
+    };
 
     info!(
         "Setup: completing (name={}, ap_keep_alive={})",
@@ -47,6 +58,7 @@ pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Jso
     let mut cfg = EncoreConfigFile::load(path).unwrap_or_default();
     cfg.device.name = device_name;
     cfg.network.ap_keep_alive = ap_keep_alive;
+    cfg.network.ap_password = Some(ap_password);
 
     match cfg.save(path) {
         Ok(()) => {
@@ -155,6 +167,28 @@ pub async fn config_save_handler(
         keep_existing_secret(
             &mut config.vpn.peer_preshared_key,
             &existing.vpn.peer_preshared_key,
+        );
+    }
+    if config
+        .network
+        .ap_password
+        .as_deref()
+        .is_some_and(|password| !encore_common::config::ap_password_is_valid(password))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "network.ap_password must be 8-63 ASCII characters" })),
+        );
+    }
+    if config
+        .network
+        .ap_ssid
+        .as_deref()
+        .is_some_and(|ssid| !encore_common::config::ap_ssid_is_valid(ssid))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "network.ap_ssid must be 1-32 ASCII characters" })),
         );
     }
     match config.save(path) {

@@ -117,6 +117,7 @@ Once Encore is running you should not need the cable again.
 
 ```bash
 cat build/firmware/rootfs.squashfs | ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa \
+  -o PreferredAuthentications=publickey \
   root@<device-ip> 'cat > /run/rootfs.squashfs && flash_image rootfs /run/rootfs.squashfs && reboot'
 ```
 

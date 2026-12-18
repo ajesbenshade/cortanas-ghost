@@ -6,7 +6,7 @@ file persists across reboots and firmware updates.
 You can edit the config in three ways:
 
 1. **Web dashboard** -- most settings are editable from the Settings panel
-2. **SSH** -- `vi /lsync/encore/config.toml` (password: `ridiculous`)
+2. **SSH** -- `vi /lsync/encore/config.toml` with an explicitly installed administrator key
 3. **OTA** -- some settings can be changed via the REST API
 
 The file uses [TOML](https://toml.io/) syntax. Every field has a built-in default, so
@@ -76,7 +76,7 @@ enabled = false
 # wifi_password = "secret"
 ap_keep_alive = true
 # ap_ssid = "Invoke-XXXX"     # override auto-generated AP SSID
-# ap_password = "ridiculous"   # override default AP password
+# ap_password = "choose-a-device-specific-secret"  # required before AP mode starts
 
 [vpn]
 enabled = false
@@ -292,10 +292,11 @@ WiFi client and access point configuration.
 | `wifi_password` | string or null | *unset* | WiFi network password (WPA2). |
 | `ap_keep_alive` | bool           | `true`  | Keep the setup AP running even after WiFi connects. Alias: `ap_fallback`. |
 | `ap_ssid`       | string or null | *auto*  | Override the AP SSID. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
-| `ap_password`   | string or null | `"ridiculous"` | Override the AP password. |
+| `ap_password`   | string or null | *unset* | Device-specific WPA2 AP password; 8-63 ASCII characters. AP mode fails closed if missing or invalid. |
 
-When `wifi_ssid` is unset, the device stays in AP mode (SSID `Invoke-XXXX` where XXXX
-is derived from the WiFi MAC, password `ridiculous`). When WiFi credentials are set, the device connects to WiFi on boot. If
+When `wifi_ssid` is unset and `ap_password` is configured, the device starts in AP mode
+(SSID `Invoke-XXXX`, where XXXX is derived from the WiFi MAC). With no configured AP
+password, use the USB dashboard for first boot. When WiFi credentials are set, the device connects to WiFi on boot. If
 `ap_keep_alive` is `true`, the AP remains active alongside WiFi for recovery access
 (note: 5 GHz WiFi will conflict with the 2.4 GHz AP on the single-radio chip).
 

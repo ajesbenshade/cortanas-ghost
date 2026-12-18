@@ -2,7 +2,7 @@
 
 How to reach the speaker over a USB cable, with no WiFi involved. The speaker exposes a USB
 network gadget: plug it into a computer and it appears as a USB network adapter at the
-address `10.55.55.1`. From there you get the web dashboard, SSH, and the same API the
+address `10.55.55.1`. From there you get the web dashboard, optional key-only SSH, and the same API the
 desktop and mobile apps use.
 
 This works independently of WiFi and comes up automatically at boot, so it also doubles as a
@@ -23,21 +23,20 @@ recovery channel when WiFi or the access point is unavailable.
    `10.55.55.50`). The speaker itself is at `10.55.55.1`.
 3. Open the dashboard: browse to `http://10.55.55.1/`. This link is plain HTTP, so there is
    no certificate prompt.
-4. For a shell, SSH in as `root`:
+4. If this image was built with an administrator public key, SSH in as `root`:
 
    ```bash
-   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
+   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa \
+     -o PreferredAuthentications=publickey -i ~/.ssh/encore_ed25519 root@10.55.55.1
    ```
 
-   The password is `ridiculous`. The extra `-o` flags are needed because the speaker runs
-   Dropbear, an older SSH server that needs the legacy RSA host-key algorithms enabled.
+   Root password authentication is disabled. The `-i` path must match the public key
+   supplied with `--ssh-key` or `ENCORE_ROOT_SSH_PUBLIC_KEY_FILE` when building the
+   firmware. The extra host-key flags are needed by the device's older Dropbear server.
 
-   If you are on an untrusted network, change the password with `passwd` after logging in.
-   It is the same on every device by default.
-
-WiFi access still works as before: join the `Invoke-XXXX` network (password `ridiculous`),
-let the captive portal open the dashboard, or browse to `http://192.168.43.1`. SSH reaches
-the speaker at its LAN or AP address the same way.
+After setting a device-specific AP password in the USB dashboard, WiFi access is
+available on the `Invoke-XXXX` network. If that password is absent or invalid, the
+firmware does not start an AP. The USB dashboard remains the supported recovery path.
 
 ## How It Works
 

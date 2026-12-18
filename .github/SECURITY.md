@@ -1,15 +1,18 @@
 # Security
 
-## Default Credentials
+## Default Administrative Access
 
-The following default credentials are **intentional** and documented:
+Encore does not ship a root password or a shared WiFi AP password.
 
-- **SSH**: root / `ridiculous`
-- **WiFi AP**: `Invoke-XXXX` / `ridiculous` (SSID is unique per device, derived from MAC)
+- **SSH**: root password authentication is disabled. Shell access is available only
+  when a public key is explicitly installed with
+  `ENCORE_ROOT_SSH_PUBLIC_KEY_FILE` at firmware-build time.
+- **WiFi AP**: AP mode does not start until a device-specific 8-63 character
+  `network.ap_password` is configured through the USB dashboard or config API.
+- **Recovery**: the USB dashboard at `http://10.55.55.1/` remains available for
+  first boot and recovery without enabling a shared network credential.
 
-The password is the same for all devices running Encore. The SSID varies per device. The device is designed for
-use on trusted local networks. If you expose your Invoke to the internet,
-change the root password via SSH (`passwd`).
+Do not expose the device's management ports directly to the internet.
 
 ## TLS Certificates
 
@@ -17,7 +20,7 @@ Each speaker makes its own HTTPS certificate at first boot, so no certificate or
 
 ## Reporting Vulnerabilities
 
-If you find a security issue beyond the intentional defaults above, please
+If you find a security issue, please
 **do not open a public issue**. Instead, use GitHub's private vulnerability
 reporting:
 
