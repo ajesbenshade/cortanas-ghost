@@ -168,17 +168,25 @@ make encore
 
 Then deploy `build/encore` to the device by either:
 
-1. **Web UI** (recommended): upload the binary in the dashboard's Update tab. It is staged
-   as `/lsync/encore/encore_next` and promoted on the next boot.
-2. **SSH**: stage it manually, then reboot:
+1. Sign the binary with the release key using a monotonically increasing sequence:
    ```bash
-   cat build/encore | ssh root@<device-ip> 'cat > /run/encore_next'
-   ssh root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync && reboot'
+   python3 scripts/build/package_update.py \
+     --kind encore --sequence 123 \
+     --private-key /secure/path/to/update-private.pem \
+     build/encore build/encore.encorepkg
+   ```
+2. **Web UI** (recommended): upload the `.encorepkg` in the dashboard's Update
+   tab. It is cryptographically verified, then staged and re-verified at boot.
+3. **SSH**: stage the signed package manually, then reboot:
+   ```bash
+   ENCORE_UPDATE_PACKAGE=build/encore.encorepkg \
+     bash scripts/device/deploy_encore.sh <device-ip>
    ```
    (Upload to `/run` first; writing directly into `/lsync` over SSH can silently truncate.)
 
-The supervisor promotes a staged binary only after it runs stably, and falls back to the
-previous binary if it crashes at boot, so a bad build costs you one reboot, not a reflash.
+The rootfs-baked verifier rejects unsigned, tampered, wrong-target, or rollback
+packages before promotion. The supervisor still falls back to the previous
+binary if a correctly signed build crashes at boot.
 
 **Do not `kill` the running Encore process to restart it.** A dirty kill leaves WiFi, the
 DSP, and the watchdog in undefined states and can require a USB reflash. Always deploy via

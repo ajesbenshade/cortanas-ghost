@@ -5,7 +5,7 @@
 # Encore (single Rust binary) replaces all stock services. The supervisor
 # manages a fallback chain:
 #
-#   1. Promote encore_next → encore (if staged OTA exists)
+#   1. Verify and promote encore_next.encorepkg → encore (if staged OTA exists)
 #   2. Clean stale OTA if rootfs binary is newer (rootfs flash = new intended version)
 #   3. Run primary binary (/lsync/encore/encore or /usr/bin/encore)
 #   4. If primary crashes fast (< 5 min): quarantine it, try fallback (/usr/bin/encore)
@@ -16,7 +16,7 @@
 #
 # Safety mechanisms:
 #   - Manual disable: touch /lsync/encore/disabled
-#   - OTA binary: upload to /lsync/encore/encore_next, promoted at next boot
+#   - OTA binary: signed package in /lsync/encore/encore_next.encorepkg
 
 # ── 1. Immediate amp mute (prevent boot pop) ──
 /usr/bin/i2c_mute 2>/dev/null && echo "mount_partition: amp muted" || echo "mount_partition: mute failed"
@@ -74,13 +74,69 @@ mkdir -p /dev/net
 # Priority: /lsync/encore/encore (OTA) > /usr/bin/encore (rootfs-baked)
 # Fallback is always the rootfs binary — last known-good release.
 
-# 4a. Promote staged OTA immediately (supervisor can't — it blocks on the running daemon)
+# 4a. Verify and promote staged OTA immediately (supervisor can't — it blocks
+# on the running daemon). The rootfs-baked verifier trusts only the embedded
+# release key; an unsigned or malformed writable-partition payload is never run.
 PROMOTED=0
-if [ -f /lsync/encore/encore_next ]; then
-    chmod +x /lsync/encore/encore_next
-    mv /lsync/encore/encore_next /lsync/encore/encore
-    PROMOTED=1
-    echo "mount_partition: promoted encore_next → encore"
+if [ -f /lsync/encore/encore_next.encorepkg ]; then
+    rm -f /lsync/encore/encore_next.verified.tmp /lsync/encore/encore_next
+    if /usr/bin/encore --extract-update \
+        /lsync/encore/encore_next.encorepkg \
+        /lsync/encore/encore_next; then
+        chmod 700 /lsync/encore/encore_next
+        HAD_PREVIOUS=0
+        HAD_PREVIOUS_PACKAGE=0
+        BACKUP_OK=1
+        if [ -f /lsync/encore/encore ]; then
+            if mv /lsync/encore/encore /lsync/encore/encore.previous; then
+                HAD_PREVIOUS=1
+            else
+                BACKUP_OK=0
+            fi
+        fi
+        if [ -f /lsync/encore/encore.encorepkg ]; then
+            if mv /lsync/encore/encore.encorepkg \
+                /lsync/encore/encore.previous.encorepkg; then
+                HAD_PREVIOUS_PACKAGE=1
+            else
+                BACKUP_OK=0
+            fi
+        fi
+        if [ "$BACKUP_OK" = "1" ] &&
+            mv /lsync/encore/encore_next /lsync/encore/encore &&
+            /usr/bin/encore --commit-update \
+                /lsync/encore/encore_next.encorepkg &&
+            mv /lsync/encore/encore_next.encorepkg \
+                /lsync/encore/encore.encorepkg &&
+            /usr/bin/encore --verify-installed \
+                /lsync/encore/encore.encorepkg \
+                /lsync/encore/encore; then
+            rm -f /lsync/encore/encore.previous \
+                /lsync/encore/encore.previous.encorepkg
+            PROMOTED=1
+            echo "mount_partition: verified and promoted signed OTA"
+        else
+            rm -f /lsync/encore/encore /lsync/encore/encore.encorepkg \
+                /lsync/encore/encore_next
+            if [ "$HAD_PREVIOUS" = "1" ]; then
+                mv /lsync/encore/encore.previous /lsync/encore/encore
+            fi
+            if [ "$HAD_PREVIOUS_PACKAGE" = "1" ]; then
+                mv /lsync/encore/encore.previous.encorepkg \
+                    /lsync/encore/encore.encorepkg
+            fi
+            mv /lsync/encore/encore_next.encorepkg \
+                /lsync/encore/encore_next.rejected 2>/dev/null
+            echo "mount_partition: failed to promote verified OTA"
+        fi
+    else
+        mv /lsync/encore/encore_next.encorepkg \
+            /lsync/encore/encore_next.rejected 2>/dev/null
+        echo "mount_partition: rejected untrusted OTA package"
+    fi
+elif [ -f /lsync/encore/encore_next ]; then
+    mv /lsync/encore/encore_next /lsync/encore/encore_next.rejected 2>/dev/null
+    echo "mount_partition: rejected legacy unsigned encore_next"
 fi
 
 # 4b. Clean stale OTA binary after rootfs flash.
@@ -96,10 +152,30 @@ fi
 # binary is still caught safely by the supervisor's fast-crash quarantine.
 if [ "$PROMOTED" = "0" ] && [ -x /usr/bin/encore ] && [ -f /lsync/encore/encore ] && [ /usr/bin/encore -nt /lsync/encore/encore ]; then
     rm -f /lsync/encore/encore
+    rm -f /lsync/encore/encore.encorepkg
     echo "mount_partition: removed stale OTA binary (rootfs is newer)"
 fi
 
-# 4c. Select primary and fallback
+# 4c. Rebuild an existing OTA binary from its retained signed package.
+# This makes the writable partition executable, and its mtime/permission bits,
+# untrusted: tampering is repaired from the signature-verified package, while
+# a legacy binary without a package is quarantined and never selected.
+if [ "$PROMOTED" = "0" ] && [ -f /lsync/encore/encore ]; then
+    if [ ! -f /lsync/encore/encore.encorepkg ] ||
+        ! /usr/bin/encore --verify-installed \
+            /lsync/encore/encore.encorepkg \
+            /lsync/encore/encore; then
+        mv /lsync/encore/encore /lsync/encore/encore.unverified 2>/dev/null
+        mv /lsync/encore/encore.encorepkg \
+            /lsync/encore/encore.encorepkg.rejected 2>/dev/null
+        echo "mount_partition: quarantined unverified OTA binary"
+    else
+        chmod 700 /lsync/encore/encore
+        echo "mount_partition: verified active OTA package"
+    fi
+fi
+
+# 4d. Select primary and fallback
 PRIMARY=""
 FALLBACK=""
 

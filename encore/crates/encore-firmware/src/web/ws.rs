@@ -12,6 +12,8 @@ use encore_common::protocol::ClientMsg;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+const ADMIN_AUTH_TYPE: &str = "encore-admin-auth";
+
 /// WebSocket upgrade handler at /ws.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -28,6 +30,7 @@ const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     info!("WebSocket: client connected");
     let mut rx = state.ws_tx.subscribe();
+    let mut authenticated = false;
 
     // Send boot mode on connect so the dashboard knows if we're in safe mode
     {
@@ -108,9 +111,27 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         debug!("WebSocket: received text: {}", text);
+                        if let Some(token) = parse_admin_auth(&text) {
+                            authenticated = super::auth::supplied_token_is_valid(&token);
+                            if !authenticated {
+                                warn!("WebSocket: rejected administrator authentication");
+                            } else {
+                                debug!("WebSocket: administrator authenticated");
+                            }
+                            continue;
+                        }
                         match serde_json::from_str::<ClientMsg>(&text) {
                             Ok(client_msg) => {
                                 debug!("WebSocket: ClientMsg: {:?}", client_msg);
+                                if message_requires_admin(&client_msg)
+                                    && !authenticated
+                                    && super::auth::admin_token_is_provisioned()
+                                {
+                                    warn!(
+                                        "WebSocket: rejected unauthenticated privileged message"
+                                    );
+                                    continue;
+                                }
                                 if let Err(e) = state.client_tx.try_send(client_msg) {
                                     warn!("WebSocket: ClientMsg route failed: {}", e);
                                 }
@@ -126,6 +147,15 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                         match rkyv::from_bytes::<ClientMsg, rkyv::rancor::Error>(&data) {
                             Ok(client_msg) => {
                                 debug!("WebSocket: ClientMsg (rkyv): {:?}", client_msg);
+                                if message_requires_admin(&client_msg)
+                                    && !authenticated
+                                    && super::auth::admin_token_is_provisioned()
+                                {
+                                    warn!(
+                                        "WebSocket: rejected unauthenticated binary privileged message"
+                                    );
+                                    continue;
+                                }
                                 if let Err(e) = state.client_tx.try_send(client_msg) {
                                     warn!("WebSocket: ClientMsg route failed: {}", e);
                                 }
@@ -152,4 +182,48 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     }
 
     info!("WebSocket: client disconnected");
+}
+
+fn parse_admin_auth(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("type").and_then(|v| v.as_str()) != Some(ADMIN_AUTH_TYPE) {
+        return None;
+    }
+    value
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+}
+
+fn message_requires_admin(message: &ClientMsg) -> bool {
+    !matches!(
+        message,
+        ClientMsg::RequestConfig
+            | ClientMsg::RequestNetworkState
+            | ClientMsg::RequestAudioState
+            | ClientMsg::RequestGroupStatus
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{message_requires_admin, parse_admin_auth};
+    use encore_common::protocol::ClientMsg;
+
+    #[test]
+    fn parses_only_admin_auth_frames() {
+        let valid = r#"{"type":"encore-admin-auth","token":"secret"}"#;
+        assert_eq!(parse_admin_auth(valid).as_deref(), Some("secret"));
+        assert_eq!(
+            parse_admin_auth(r#"{"type":"RequestConfig","token":"secret"}"#),
+            None
+        );
+        assert_eq!(parse_admin_auth("not-json"), None);
+    }
+
+    #[test]
+    fn read_only_requests_do_not_require_admin_but_controls_do() {
+        assert!(!message_requires_admin(&ClientMsg::RequestConfig));
+        assert!(message_requires_admin(&ClientMsg::SetMicMute(true)));
+    }
 }

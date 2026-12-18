@@ -534,9 +534,40 @@ pub fn check_setup_status() {
                 window.location().set_hash("setup").ok();
             } else {
                 crate::state::with_mut(|s| s.setup_complete = true);
+                pair_admin_token_over_usb(&origin).await;
             }
         }
     });
+}
+
+async fn pair_admin_token_over_usb(origin: &str) {
+    if dom::admin_authorization().is_some() {
+        return;
+    }
+    let url = format!("{origin}/api/admin/token");
+    let response =
+        match wasm_bindgen_futures::JsFuture::from(dom::window().fetch_with_str(&url)).await {
+            Ok(value) => value.unchecked_into::<web_sys::Response>(),
+            Err(_) => return,
+        };
+    if !response.ok() {
+        return;
+    }
+    let text = match response.text() {
+        Ok(promise) => match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(value) => value.as_string(),
+            Err(_) => return,
+        },
+        Err(_) => return,
+    };
+    let Some(text) = text else {
+        return;
+    };
+    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some(token) = body.get("admin_token").and_then(|v| v.as_str()) {
+            dom::save_admin_token(token);
+        }
+    }
 }
 
 /// Route to the current hash path: highlight the active nav destination and

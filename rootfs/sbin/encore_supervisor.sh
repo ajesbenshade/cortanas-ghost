@@ -14,9 +14,9 @@
 # Quarantine: bad binaries on /lsync are renamed to .bad so they aren't
 # retried after reboot. This keeps the AP up — no reboot cycle.
 #
-# Promotion: encore_next is promoted to encore at boot time by
-# mount_partition.sh (before supervisor starts). If the promoted binary
-# is bad, it gets quarantined here and we fall back to /usr/bin/encore.
+# Promotion: a signed encore_next.encorepkg is verified and promoted at boot
+# by mount_partition.sh. If the resulting binary crashes, it is quarantined
+# here and we fall back to /usr/bin/encore.
 #
 # Watchdog handoff:
 #   - Supervisor owns watchdog between Encore runs (prevents reboot during restart)
@@ -144,7 +144,7 @@ echo "supervisor: safe mode"
 # Ensure AP is running — Encore may have stopped it. Restart it for SSH access.
 echo "supervisor: restarting AP for SSH recovery access"
 /sbin/start_ap.sh >/tmp/supervisor_ap.log 2>&1 &
-echo "supervisor: upload /lsync/encore/encore_next and reboot to recover"
+echo "supervisor: install a signed .encorepkg update and reboot to recover"
 echo "supervisor: or rm /lsync/encore/encore.bad and reboot to retry"
 
 # Pet watchdog forever. If this loop dies, fd 9 closes without magic V,

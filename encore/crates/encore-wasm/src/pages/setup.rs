@@ -514,7 +514,24 @@ fn finish_setup() {
         opts.set_headers(&headers);
 
         let request = web_sys::Request::new_with_str_and_init(&url, &opts).unwrap();
-        let _ = JsFuture::from(window.fetch_with_request(&request)).await;
+        let response = match JsFuture::from(window.fetch_with_request(&request)).await {
+            Ok(response) => response.unchecked_into::<web_sys::Response>(),
+            Err(_) => return,
+        };
+        if !response.ok() {
+            return;
+        }
+        if let Ok(text) = response.text() {
+            if let Ok(value) = JsFuture::from(text).await {
+                if let Some(text) = value.as_string() {
+                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(token) = body.get("admin_token").and_then(|v| v.as_str()) {
+                            crate::dom::save_admin_token(token);
+                        }
+                    }
+                }
+            }
+        }
 
         // Mark setup complete and navigate to dashboard
         crate::state::with_mut(|s| {
