@@ -39,6 +39,8 @@ microfft.workspace = true
 rcgen.workspace = true
 time.workspace = true
 x509-parser.workspace = true
+ring.workspace = true
+subtle.workspace = true
 
 [build-dependencies]
 cc = "1"

@@ -8,8 +8,9 @@ use wasm_bindgen_futures::JsFuture;
 
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/ajesbenshade/cortanas-ghost/releases?per_page=5";
-const MAX_ENCORE_SIZE: f64 = 16.0 * 1024.0 * 1024.0;
-const MAX_ROOTFS_SIZE: f64 = 84_824_064.0;
+const UPDATE_HEADER_SIZE: f64 = 128.0;
+const MAX_ENCORE_SIZE: f64 = 16.0 * 1024.0 * 1024.0 + UPDATE_HEADER_SIZE;
+const MAX_ROOTFS_SIZE: f64 = 84_824_064.0 + UPDATE_HEADER_SIZE;
 
 #[derive(serde::Deserialize)]
 struct GithubRelease {
@@ -85,7 +86,7 @@ pub fn render(container: &web_sys::Element) {
         &dom::el(
             "div",
             "text-sm text-muted mt-8",
-            Some("SquashFS rootfs (.squashfs) or Encore binary (ELF)"),
+            Some("Signed Encore update package (.encorepkg)"),
         ),
     );
 
@@ -259,8 +260,7 @@ fn check_for_updates() {
             let asset = release
                 .assets
                 .iter()
-                .find(|a| a.name == "encore")
-                .or_else(|| release.assets.first());
+                .find(|a| a.name.ends_with(".encorepkg"));
 
             if let Some(asset) = asset {
                 show_update_available(release, asset);
@@ -390,9 +390,10 @@ fn do_github_install(url: String, version: String) {
             }
         };
 
-        // Verify ELF magic
+        // Verify the signed package envelope. The device verifies its signature
+        // and payload digest before staging or flashing.
         let preview = js_sys::Uint8Array::new(&buffer);
-        if preview.length() < 4 {
+        if preview.length() < 10 {
             show_upload_error("Downloaded file too small");
             return;
         }
@@ -402,8 +403,12 @@ fn do_github_install(url: String, version: String) {
             preview.get_index(2),
             preview.get_index(3),
         ];
-        if magic != [0x7f, 0x45, 0x4c, 0x46] {
-            show_upload_error("Downloaded file is not a valid ELF binary");
+        if magic != *b"ENCO" {
+            show_upload_error("Downloaded file is not a signed Encore update");
+            return;
+        }
+        if preview.get_index(9) != 1 {
+            show_upload_error("Downloaded update is not an Encore binary package");
             return;
         }
 
@@ -423,6 +428,19 @@ fn do_github_install(url: String, version: String) {
         };
         if xhr.open_with_async("POST", &upload_url, true).is_err() {
             show_upload_error("Failed to open connection");
+            return;
+        }
+        let Some(authorization) = dom::admin_authorization() else {
+            show_upload_error(
+                "Administrator credential is missing; connect over USB to pair this device",
+            );
+            return;
+        };
+        if xhr
+            .set_request_header("Authorization", &authorization)
+            .is_err()
+        {
+            show_upload_error("Failed to authorize upload request");
             return;
         }
 
@@ -493,7 +511,7 @@ fn handle_file(file: web_sys::File) {
     }
 
     wasm_bindgen_futures::spawn_local(async move {
-        // Read first 4 bytes for magic detection (don't buffer the whole file)
+        // Read the signed package header for artifact-type detection.
         let slice = match file.slice_with_f64_and_f64(0.0, 4.0) {
             Ok(s) => s,
             Err(_) => {
@@ -520,12 +538,31 @@ fn handle_file(file: web_sys::File) {
             header.get_index(3),
         ];
 
-        let (endpoint, label, max_size) = if magic == [0x68, 0x73, 0x71, 0x73] {
+        if magic != *b"ENCO" {
+            show_upload_error("Unrecognized file type (expected .encorepkg)");
+            return;
+        }
+        let kind_slice = match file.slice_with_f64_and_f64(9.0, 10.0) {
+            Ok(s) => s,
+            Err(_) => {
+                show_upload_error("Failed to read update package header");
+                return;
+            }
+        };
+        let kind_buf = match JsFuture::from(kind_slice.array_buffer()).await {
+            Ok(buf) => buf,
+            Err(_) => {
+                show_upload_error("Failed to read update package header");
+                return;
+            }
+        };
+        let kind = js_sys::Uint8Array::new(&kind_buf).get_index(0);
+        let (endpoint, label, max_size) = if kind == 2 {
             ("/api/firmware/flash", "SquashFS rootfs", MAX_ROOTFS_SIZE)
-        } else if magic == [0x7f, 0x45, 0x4c, 0x46] {
+        } else if kind == 1 {
             ("/api/update", "Encore binary", MAX_ENCORE_SIZE)
         } else {
-            show_upload_error("Unrecognized file type (expected SquashFS or ELF)");
+            show_upload_error("Unknown artifact type in update package");
             return;
         };
 
@@ -579,6 +616,19 @@ fn start_upload(file: &web_sys::File, endpoint: &str, label: &str) {
     };
     if xhr.open_with_async("POST", &url, true).is_err() {
         show_upload_error("Failed to open connection");
+        return;
+    }
+    let Some(authorization) = dom::admin_authorization() else {
+        show_upload_error(
+            "Administrator credential is missing; connect over USB to pair this device",
+        );
+        return;
+    };
+    if xhr
+        .set_request_header("Authorization", &authorization)
+        .is_err()
+    {
+        show_upload_error("Failed to authorize upload request");
         return;
     }
 

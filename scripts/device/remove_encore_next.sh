@@ -1,9 +1,8 @@
 #!/bin/bash
 # remove_encore_next.sh — Remove staged encore_next from device if present
 #
-# encore_next is the OTA staging slot — the supervisor runs it in preference
-# to /lsync/encore/encore. Removing it forces the supervisor back to the
-# regular binary (or /usr/bin/encore as fallback).
+# encore_next.encorepkg is the OTA staging slot. Removing it discards the
+# pending signed update before boot-time verification and promotion.
 #
 # Usage (from WSL):
 #   bash scripts/device/remove_encore_next.sh [ip]
@@ -12,14 +11,14 @@
 IP="${1:-$ENCORE_DEVICE_IP}"
 SSH_OPTS="$ENCORE_SSH_OPTS -o ConnectTimeout=5"
 
-echo "=== Remove encore_next ==="
+echo "=== Remove pending Encore update ==="
 echo "Target: $IP"
 echo ""
 
 CMD='
-if [ -f /lsync/encore/encore_next ]; then
-    SIZE=$(wc -c < /lsync/encore/encore_next)
-    rm -f /lsync/encore/encore_next
+if [ -f /lsync/encore/encore_next.encorepkg ]; then
+    SIZE=$(wc -c < /lsync/encore/encore_next.encorepkg)
+    rm -f /lsync/encore/encore_next.encorepkg
     echo "REMOVED:${SIZE}"
 else
     echo "NOT_FOUND"
@@ -37,11 +36,11 @@ fi
 
 case "$RESULT" in
     NOT_FOUND)
-        echo "encore_next not present — nothing to do."
+        echo "pending update not present — nothing to do."
         ;;
     REMOVED:*)
         SIZE="${RESULT#REMOVED:}"
-        echo "Removed encore_next (${SIZE} bytes)."
+        echo "Removed pending update (${SIZE} bytes)."
         echo "Supervisor will now use /lsync/encore/encore or /usr/bin/encore on next run."
         ;;
     *)

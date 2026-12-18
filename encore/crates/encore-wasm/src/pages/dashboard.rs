@@ -47,6 +47,11 @@ pub fn render(container: &web_sys::Element) {
             let url = format!("{}/api/reboot", origin);
             let opts = web_sys::RequestInit::new();
             opts.set_method("POST");
+            let headers = web_sys::Headers::new().unwrap();
+            if let Some(authorization) = dom::admin_authorization() {
+                headers.set("Authorization", &authorization).ok();
+            }
+            opts.set_headers(&headers);
             if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
                 let _ = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&req)).await;
             }

@@ -42,7 +42,14 @@ fn do_connect(backoff_ms: i32) {
     // In standalone mode, connect to the configured speaker host.
     // Otherwise, derive from page origin (device-served mode).
     let (host, protocol) = match crate::state::with(|s| s.speaker_host.clone()) {
-        Some(h) => (h, "ws"),
+        Some(h) => {
+            let protocol = if crate::dom::api_origin().starts_with("https://") {
+                "wss"
+            } else {
+                "ws"
+            };
+            (h, protocol)
+        }
         None => {
             let location = window.location();
             let h = location.host().unwrap_or_else(|_| "localhost".into());
@@ -70,6 +77,7 @@ fn do_connect(backoff_ms: i32) {
     let onopen = Closure::wrap(Box::new(|_: JsValue| {
         web_sys::console::log_1(&"WS: connected".into());
         crate::app::set_connection_status(true);
+        send_admin_auth();
         // Request current config + network + audio state on connect, so pages
         // populate even when the dashboard opens after the subsystems booted.
         send_msg(&ClientMsg::RequestConfig);
@@ -129,6 +137,25 @@ fn schedule_reconnect(delay_ms: i32) {
         },
         delay_ms,
     );
+}
+
+pub fn send_admin_auth() {
+    let Some(token) = crate::dom::admin_token_value() else {
+        return;
+    };
+    WS.with(|w| {
+        if let Some(ws) = w.borrow().as_ref() {
+            if ws.ready_state() == WebSocket::OPEN {
+                let message = serde_json::json!({
+                    "type": "encore-admin-auth",
+                    "token": token,
+                });
+                if let Ok(json) = serde_json::to_string(&message) {
+                    ws.send_with_str(&json).ok();
+                }
+            }
+        }
+    });
 }
 
 /// Send a ClientMsg as JSON over the WebSocket.

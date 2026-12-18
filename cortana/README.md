@@ -67,8 +67,8 @@ a GPU for speech-to-text and Claude Haiku through Copilot.
 ## Setup on Ubuntu
 
 1. **Firmware.** Flash Encore to the speaker as its README describes, then
-   install this repo's build over Wi-Fi:
-   `make encore` and `curl -k --data-binary @build/encore https://<speaker-ip>/api/update`.
+   install a signed `.encorepkg` through the dashboard's Update tab. Raw or
+   unsigned ELF/SquashFS uploads are intentionally rejected.
    `firmware/12-build-encore-server.sh` builds just that program on Linux
    (toolchain: `firmware/02-tools.sh`).
 2. **Packages.**

@@ -142,13 +142,30 @@ jobs:
 
       - name: Prepare release assets
         id: assets
+        env:
+          ENCORE_UPDATE_SIGNING_KEY: ${{ secrets.ENCORE_UPDATE_SIGNING_KEY }}
         run: |
           VERSION=${{ needs.build.outputs.version }}
+          test -n "$ENCORE_UPDATE_SIGNING_KEY" || {
+            echo "ENCORE_UPDATE_SIGNING_KEY repository secret is required"
+            exit 1
+          }
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          umask 077
+          printf '%s' "$ENCORE_UPDATE_SIGNING_KEY" > "$KEY_FILE"
           cd artifacts
           mv encore "encore-${VERSION}-arm"
-          sha256sum "encore-${VERSION}-arm" > "encore-${VERSION}-arm.sha256"
-          ARM_SIZE=$(du -h "encore-${VERSION}-arm" | cut -f1)
-          ARM_SHA=$(sha256sum "encore-${VERSION}-arm" | cut -d' ' -f1)
+          python3 ../scripts/build/package_update.py \
+            --kind encore \
+            --sequence "$GITHUB_RUN_NUMBER" \
+            --private-key "$KEY_FILE" \
+            "encore-${VERSION}-arm" \
+            "encore-${VERSION}-arm.encorepkg"
+          sha256sum "encore-${VERSION}-arm.encorepkg" \
+            > "encore-${VERSION}-arm.encorepkg.sha256"
+          ARM_SIZE=$(du -h "encore-${VERSION}-arm.encorepkg" | cut -f1)
+          ARM_SHA=$(sha256sum "encore-${VERSION}-arm.encorepkg" | cut -d' ' -f1)
           {
             echo "arm_size=${ARM_SIZE}"
             echo "arm_sha=${ARM_SHA}"
@@ -164,15 +181,16 @@ jobs:
 
             | File | Size | How to use |
             |------|------|------------|
-            | `encore-${{ needs.build.outputs.version }}-arm` | ${{ steps.assets.outputs.arm_size }} | Drop-in Encore binary — upload via the web dashboard Update tab, or stage as `/lsync/encore/encore_next` over SSH. |
+            | `encore-${{ needs.build.outputs.version }}-arm.encorepkg` | ${{ steps.assets.outputs.arm_size }} | Signed Encore update package for the web dashboard Update tab. |
 
             ## SHA256
             ```
-            ${{ steps.assets.outputs.arm_sha }}  encore-${{ needs.build.outputs.version }}-arm
+            ${{ steps.assets.outputs.arm_sha }}  encore-${{ needs.build.outputs.version }}-arm.encorepkg
             ```
 
             ## Building a full firmware image
 
             To produce a flashable `rootfs.squashfs` or `83_IMAGE` for a first-time USB flash, clone the repo and run `make firmware` against your own stock image. See the [build guide](docs/build-guide.md) and [flashing guide](docs/flashing.md). The project does not redistribute Harman's firmware; you provide the stock image and the build script merges the Encore overlay onto it locally.
           files: |
-            artifacts/encore-*
+            artifacts/encore-*.encorepkg
+            artifacts/encore-*.encorepkg.sha256

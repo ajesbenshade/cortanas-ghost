@@ -33,11 +33,12 @@ mod sense;
 mod spotify;
 mod subsystem;
 #[cfg(target_os = "linux")]
+mod update_package;
+#[cfg(target_os = "linux")]
 mod vpn;
 mod wakeword;
 #[cfg(target_os = "linux")]
 mod watchdog;
-#[cfg(target_os = "linux")]
 mod web;
 mod wyoming;
 
@@ -76,6 +77,57 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if matches!(
+            args.get(1).map(String::as_str),
+            Some("--extract-update") | Some("--verify-installed")
+        ) {
+            if args.len() != 4 {
+                eprintln!("usage: encore-firmware (--extract-update|--verify-installed) PACKAGE OUTPUT");
+                std::process::exit(2);
+            }
+            let result = if args[1] == "--extract-update" {
+                update_package::verify_and_extract_file(
+                    std::path::Path::new(&args[2]),
+                    std::path::Path::new(&args[3]),
+                    update_package::ArtifactKind::EncoreBinary,
+                    std::path::Path::new(update_package::SEQUENCE_PATH),
+                )
+                .map(|_| ())
+            } else {
+                update_package::verify_installed_file(
+                    std::path::Path::new(&args[2]),
+                    std::path::Path::new(&args[3]),
+                    update_package::ArtifactKind::EncoreBinary,
+                    std::path::Path::new(update_package::SEQUENCE_PATH),
+                )
+                .map(|_| ())
+            };
+            if let Err(e) = result {
+                eprintln!("update verification failed: {e:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if args.get(1).map(String::as_str) == Some("--commit-update") {
+            if args.len() != 3 {
+                eprintln!("usage: encore-firmware --commit-update PACKAGE");
+                std::process::exit(2);
+            }
+            if let Err(e) = update_package::commit_verified_package(
+                std::path::Path::new(&args[2]),
+                update_package::ArtifactKind::EncoreBinary,
+                std::path::Path::new(update_package::SEQUENCE_PATH),
+            ) {
+                eprintln!("update commit failed: {e:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+
     // Record uncaught panics (with file:line) durably before anything else runs.
     #[cfg(target_os = "linux")]
     crashlog::install_panic_hook(std::path::PathBuf::from("/lsync/encore"));

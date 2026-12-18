@@ -280,3 +280,36 @@ pub fn remove_local(key: &str) {
         storage.remove_item(key).ok();
     }
 }
+
+fn admin_token_key() -> String {
+    let origin = api_origin();
+    let host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(&origin);
+    format!("encore_admin_token:{host}")
+}
+
+fn admin_token() -> Option<String> {
+    if !api_origin().starts_with("https://") {
+        return None;
+    }
+    get_local(&admin_token_key())
+}
+
+pub fn admin_authorization() -> Option<String> {
+    admin_token().map(|token| format!("Bearer {token}"))
+}
+
+pub fn admin_token_value() -> Option<String> {
+    admin_token()
+}
+
+pub fn save_admin_token(token: &str) {
+    set_local(&admin_token_key(), token);
+    crate::ws::send_admin_auth();
+}
+
+pub fn clear_admin_token() {
+    remove_local(&admin_token_key());
+}
