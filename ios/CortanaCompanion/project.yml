@@ -1,0 +1,39 @@
+name: CortanaCompanion
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  CortanaCompanion:
+    type: application
+    platform: iOS
+    sources:
+      - CortanaCompanion
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cortanasghost.companion
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Cortana Companion uses Bluetooth to find your Cortana speakers and set up their Wi-Fi."
+        TARGETED_DEVICE_FAMILY: "1"
+  CortanaCompanionTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - CortanaCompanionTests
+    dependencies:
+      - target: CortanaCompanion
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cortanasghost.companion.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  CortanaCompanion:
+    build:
+      targets:
+        CortanaCompanion: all
+        CortanaCompanionTests: [test]
+    test:
+      targets:
+        - CortanaCompanionTests

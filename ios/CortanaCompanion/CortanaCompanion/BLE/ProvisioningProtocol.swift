@@ -27,6 +27,20 @@ struct SpeakerStatus: Codable {
         case vpnEnabled = "vpn_enabled", vpnAddress = "vpn_address", vpnConnected = "vpn_connected"
         case provisioningAllowed = "provisioning_allowed", gateReason = "gate_reason"
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(v, forKey: .v)
+        try container.encode(deviceName, forKey: .deviceName)
+        try container.encode(wifiConnected, forKey: .wifiConnected)
+        try container.encode(wifiSSID, forKey: .wifiSSID)
+        try container.encode(ip, forKey: .ip)
+        try container.encode(vpnEnabled, forKey: .vpnEnabled)
+        try container.encode(vpnAddress, forKey: .vpnAddress)
+        try container.encode(vpnConnected, forKey: .vpnConnected)
+        try container.encode(provisioningAllowed, forKey: .provisioningAllowed)
+        try container.encode(gateReason, forKey: .gateReason)
+    }
 }
 
 struct ScanRequest: Codable {

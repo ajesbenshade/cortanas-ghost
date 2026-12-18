@@ -25,6 +25,10 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(assembler.receive(frames[1]))
         XCTAssertNil(assembler.receive(frames[0], now: Date(timeIntervalSince1970: 0)))
         XCTAssertNil(assembler.receive(frames[1], now: Date(timeIntervalSince1970: 10)))
+        XCTAssertNil(assembler.receive(frames[0]))
+        let replacement = try FrameCodec.encode(Data("replacement".utf8), id: 2, maxFrameSize: 20)
+        XCTAssertEqual(assembler.receive(replacement[0]), Data("replacement".utf8))
+        XCTAssertThrowsError(try FrameCodec.encode(Data(repeating: 0, count: 2177), id: 0, maxFrameSize: 20))
         XCTAssertThrowsError(try FrameCodec.encode(Data(repeating: 0, count: 4097), id: 0, maxFrameSize: 100))
         let oversized = try FrameCodec.encode(Data(repeating: 0, count: 4096), id: 2, maxFrameSize: 100)
         for frame in oversized.dropLast() { XCTAssertNil(assembler.receive(frame)) }
@@ -36,6 +40,7 @@ final class ProtocolTests: XCTestCase {
     func testJSONPayloads() throws {
         try roundTrip(ScanRequest.self, #"{"scan":true}"#)
         try roundTrip(SpeakerStatus.self, #"{"v":1,"device_name":"Cortana Black","wifi_connected":true,"wifi_ssid":"iPhone","ip":"172.20.10.3","vpn_enabled":true,"vpn_address":"10.77.0.2/32","vpn_connected":true,"provisioning_allowed":false,"gate_reason":"locked"}"#)
+        try roundTrip(SpeakerStatus.self, #"{"v":1,"device_name":"Cortana","wifi_connected":false,"wifi_ssid":null,"ip":null,"vpn_enabled":false,"vpn_address":null,"vpn_connected":false,"provisioning_allowed":true,"gate_reason":"wifi_disconnected"}"#)
         try roundTrip(ScanResult.self, #"{"v":1,"scanning":false,"networks":[{"ssid":"HomeNet","rssi":-48,"security":"wpa2","saved":"primary"},{"ssid":"iPhone","rssi":-61,"security":"wpa2","saved":"fallback"},{"ssid":"Cafe","rssi":-80,"security":"open","saved":null}]}"#)
         try roundTrip(ProvisionRequest.self, #"{"v":1,"ssid":"iPhone","password":"example","mode":"fallback","connect_now":true}"#)
         let request = try JSONDecoder().decode(ProvisionRequest.self, from: Data(#"{"v":1,"ssid":"Cafe"}"#.utf8))
