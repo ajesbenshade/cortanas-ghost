@@ -15,7 +15,7 @@ use anyhow::Result;
 use encore_common::protocol::{NetworkState, ServerMsg, SubsystemState, WifiConnectResult};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Shared cache for the most recent WifiConnectResult, so reconnecting
 /// WebSocket clients can retrieve the result they missed during WiFi transition.
@@ -28,12 +28,31 @@ use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
 use wpa::WpaClient;
 
+/// Final result of a BLE provisioning request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiProvisionSuccess {
+    pub ssid: String,
+    /// Present only when an immediate connection obtained an IP address.
+    pub ip: Option<String>,
+}
+
 /// Commands sent to the network subsystem.
 pub enum NetworkCmd {
     /// Enter AP-only mode (e.g. button press or setup mode).
     EnterApMode,
     /// Connect to a WiFi network (moved from main.rs SetWifi handler).
     ConnectWifi { ssid: String, password: String },
+    /// Save credentials and optionally connect. The reply contains a final result;
+    /// errors are bad_request, wrong_password, not_found, timeout, busy or save_failed.
+    ProvisionWifi {
+        ssid: String,
+        password: String,
+        primary: bool,
+        connect_now: bool,
+        /// End-to-end deadline, including time spent waiting in the command queue.
+        deadline: std::time::Instant,
+        reply: oneshot::Sender<std::result::Result<WifiProvisionSuccess, &'static str>>,
+    },
     /// Request current network state broadcast.
     RequestState,
     /// Raise/lower explicit AP demand (group host, manual). The single radio is
@@ -90,6 +109,28 @@ const WIFI_RETRY_TICKS: u16 = 12;
 const POOR_SIGNAL_WARN_TICKS: u8 = 3;
 /// Ticks between AP bring-up attempts after a failed reconcile (6 × 5s = 30s).
 const AP_RECONCILE_TICKS: u8 = 6;
+
+struct ConnectGuard(Arc<AtomicBool>);
+
+#[derive(Default)]
+struct ProvisionTransaction {
+    cancelled: bool,
+    committed: Option<WifiProvisionSuccess>,
+}
+
+impl ConnectGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 pub struct NetworkSubsystem {
     ws_tx: Option<broadcast::Sender<String>>,
@@ -392,6 +433,7 @@ impl Subsystem for NetworkSubsystem {
                     .find(|n| !n.ssid.is_empty())
                 {
                     ssid = fb.ssid.clone();
+                    wifi_password = fb.password.clone().unwrap_or_default();
                 }
             }
             info!("Network: WiFi configured ({}), will connect", ssid);
@@ -438,10 +480,10 @@ impl Subsystem for NetworkSubsystem {
             let ap = self.ap_active.clone();
             let cache = self.wifi_result_cache.clone();
             let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
+            let guard = ConnectGuard::acquire(&wc).expect("initial connection is exclusive");
             tokio::task::spawn_blocking(move || {
-                wc.store(true, Ordering::Relaxed);
+                let _guard = guard;
                 let result = connect_wifi_blocking(&ssid_clone, &pw_clone, &hn_clone, ap_wanted);
-                wc.store(false, Ordering::Relaxed);
                 // Update AP flag and cache result (like user-initiated path)
                 ap.store(ap::is_ap_running(), Ordering::Relaxed);
                 if let Ok(mut guard) = cache.lock() {
@@ -463,6 +505,12 @@ impl Subsystem for NetworkSubsystem {
         let mut time_synced = ntp::is_time_synced();
         let mut ticker = interval(MONITOR_INTERVAL);
         let mut cmd_rx = self.cmd_rx.take();
+        let (provision_tx, mut provision_rx) = mpsc::unbounded_channel::<(
+            std::result::Result<WifiProvisionSuccess, &'static str>,
+            String,
+            bool,
+            Option<oneshot::Sender<std::result::Result<WifiProvisionSuccess, &'static str>>>,
+        )>();
         // Cooldown ticks after AP TX-error reset — skip TX checks to let
         // the interface stabilize (counters reset, beacons start flowing).
         let mut tx_reset_cooldown: u8 = 6; // skip first 30s (boot settling)
@@ -543,7 +591,7 @@ impl Subsystem for NetworkSubsystem {
                     }
 
                     // 2. WiFi status poll
-                    match &state {
+                    if !wifi_connecting.load(Ordering::SeqCst) { match &state {
                         NetState::ApConnecting { ssid } => {
                             // Check if WiFi connected
                             if let Some(ip) = read_interface_ip("wlan0") {
@@ -597,12 +645,6 @@ impl Subsystem for NetworkSubsystem {
                                 state_changed = true;
                             } else {
                                 connecting_ticks += 1;
-                                // ponytail: this retry (and the user-connect spawn) don't dedup
-                                // against wifi_connecting, so two connects can briefly overlap and
-                                // thrash the single AP. Self-heals via the monitor AP-health tick
-                                // (<=5s). Upgrade = guard the spawn with wifi_connecting AND clear
-                                // the flag via a Drop guard *together*; guarding alone strands the
-                                // AP if the flag ever sticks (panic skipping wc.store(false)).
                                 if connecting_ticks >= wifi_retry_ticks {
                                     connecting_ticks = 0;
                                     // Exponential backoff: 60s → 120s → 240s → … → 600s max
@@ -613,12 +655,12 @@ impl Subsystem for NetworkSubsystem {
                                     warn!("Network: WiFi not connected, retrying (next retry in {}s)", wifi_retry_ticks as u32 * 5);
                                     let wc = wifi_connecting.clone();
                                     let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
-                                    tokio::task::spawn_blocking(move || {
-                                        wc.store(true, Ordering::Relaxed);
-                                        let r = connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted);
-                                        wc.store(false, Ordering::Relaxed);
-                                        r
-                                    });
+                                    if let Some(guard) = ConnectGuard::acquire(&wc) {
+                                        tokio::task::spawn_blocking(move || {
+                                            let _guard = guard;
+                                            connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted)
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -819,12 +861,6 @@ impl Subsystem for NetworkSubsystem {
                                 state_changed = true;
                             } else {
                                 connecting_ticks += 1;
-                                // ponytail: this retry (and the user-connect spawn) don't dedup
-                                // against wifi_connecting, so two connects can briefly overlap and
-                                // thrash the single AP. Self-heals via the monitor AP-health tick
-                                // (<=5s). Upgrade = guard the spawn with wifi_connecting AND clear
-                                // the flag via a Drop guard *together*; guarding alone strands the
-                                // AP if the flag ever sticks (panic skipping wc.store(false)).
                                 if connecting_ticks >= wifi_retry_ticks {
                                     connecting_ticks = 0;
                                     // Exponential backoff: 60s → 120s → 240s → … → 600s max
@@ -835,12 +871,12 @@ impl Subsystem for NetworkSubsystem {
                                     warn!("Network: WiFi recovery retry (next retry in {}s)", wifi_retry_ticks as u32 * 5);
                                     let wc = wifi_connecting.clone();
                                     let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
-                                    tokio::task::spawn_blocking(move || {
-                                        wc.store(true, Ordering::Relaxed);
-                                        let r = connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted);
-                                        wc.store(false, Ordering::Relaxed);
-                                        r
-                                    });
+                                    if let Some(guard) = ConnectGuard::acquire(&wc) {
+                                        tokio::task::spawn_blocking(move || {
+                                            let _guard = guard;
+                                            connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted)
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -848,7 +884,7 @@ impl Subsystem for NetworkSubsystem {
                             // Update client count periodically
                             state_changed = true; // always refresh AP client count
                         }
-                    }
+                    }}
 
                     // 3. NTP check
                     if !time_synced && matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. })
@@ -877,6 +913,9 @@ impl Subsystem for NetworkSubsystem {
                 } => {
                     match cmd {
                         Some(NetworkCmd::EnterApMode) => {
+                            if wifi_connecting.load(Ordering::SeqCst) {
+                                continue;
+                            }
                             info!("Network: entering AP mode (command)");
                             self.unregister_mdns();
                             // Mirror stock "system:wifi-setup" — hold the setup animation
@@ -894,6 +933,12 @@ impl Subsystem for NetworkSubsystem {
                         }
                         Some(NetworkCmd::ConnectWifi { ssid, password }) => {
                             info!("Network: ConnectWifi({})", ssid);
+                            let Some(guard) = ConnectGuard::acquire(&wifi_connecting) else {
+                                self.broadcast_wifi_result(&WifiConnectResult {
+                                    ssid, success: false, error: Some("WiFi connection busy".into()),
+                                });
+                                continue;
+                            };
 
                             // Update stored password for retry logic
                             wifi_password = password.clone();
@@ -920,12 +965,10 @@ impl Subsystem for NetworkSubsystem {
                             let ap_active = self.ap_active.clone();
                             let hn = dhcp_name(&self.hostname);
                             let cache = self.wifi_result_cache.clone();
-                            let wc = wifi_connecting.clone();
                             let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                             tokio::task::spawn_blocking(move || {
-                                wc.store(true, Ordering::Relaxed);
+                                let _guard = guard;
                                 let result = connect_wifi_user(&ssid, &password, &hn, ap_wanted);
-                                wc.store(false, Ordering::Relaxed);
                                 // Update ap_active flag (AP may have been restarted on STA band, or left running on failure)
                                 ap_active.store(ap::is_ap_running(), Ordering::Relaxed);
                                 // Cache result for reconnecting clients
@@ -941,6 +984,51 @@ impl Subsystem for NetworkSubsystem {
                                 }
                             });
                             // The monitor loop will detect the WiFi connected state
+                        }
+                        Some(NetworkCmd::ProvisionWifi { ssid, password, primary, connect_now, deadline, reply }) => {
+                            if reply.is_closed() { continue; }
+                            if std::time::Instant::now() >= deadline {
+                                let _ = reply.send(Err("timeout"));
+                                continue;
+                            }
+                            if !valid_wifi_credentials(&ssid, &password) {
+                                let _ = reply.send(Err("bad_request"));
+                                continue;
+                            }
+                            let Some(guard) = ConnectGuard::acquire(&wifi_connecting) else {
+                                let _ = reply.send(Err("busy"));
+                                continue;
+                            };
+                            let tx = provision_tx.clone();
+                            let hn = dhcp_name(&self.hostname);
+                            let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
+                            let transaction = Arc::new(std::sync::Mutex::new(ProvisionTransaction::default()));
+                            tokio::spawn(async move {
+                                let _guard = guard;
+                                let pw = password.clone();
+                                let worker_transaction = transaction.clone();
+                                let mut worker = tokio::task::spawn_blocking(move || {
+                                    provision_wifi(&ssid, &pw, primary, connect_now, &hn, ap_wanted, deadline, &worker_transaction)
+                                });
+                                let mut reply = Some(reply);
+                                let result = tokio::select! {
+                                    result = &mut worker => result.unwrap_or(Err("timeout")),
+                                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                                        let outcome = {
+                                            let mut transaction = transaction.lock().unwrap_or_else(|e| e.into_inner());
+                                            if let Some(success) = transaction.committed.clone() {
+                                                Ok(success)
+                                            } else {
+                                                transaction.cancelled = true;
+                                                Err("timeout")
+                                            }
+                                        };
+                                        if let Some(reply) = reply.take() { let _ = reply.send(outcome); }
+                                        worker.await.unwrap_or(Err("timeout"))
+                                    }
+                                };
+                                let _ = tx.send((result, password, connect_now, reply));
+                            });
                         }
                         Some(NetworkCmd::RequestState) => {
                             let proto = self.to_protocol_state(&state);
@@ -968,11 +1056,13 @@ impl Subsystem for NetworkSubsystem {
                                 }
                                 // Renew DHCP lease with new hostname
                                 let hn = dhcp_name(&self.hostname);
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = std::process::Command::new("dhcpcd")
-                                        .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
-                                        .status();
-                                });
+                                if !wifi_connecting.load(Ordering::SeqCst) {
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = std::process::Command::new("dhcpcd")
+                                            .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
+                                            .status();
+                                    });
+                                }
                                 // Broadcast updated state (hostname appears in NetworkState)
                                 let proto = self.to_protocol_state(&state);
                                 self.broadcast_state(&proto);
@@ -1013,6 +1103,22 @@ impl Subsystem for NetworkSubsystem {
                             break;
                         }
                     }
+                }
+
+                Some((result, password, connect_now, reply)) = provision_rx.recv() => {
+                    if connect_now {
+                        self.ap_active.store(ap::is_ap_running(), Ordering::Relaxed);
+                    }
+                    if let Ok(ref success) = result {
+                        if connect_now {
+                            wifi_password = password;
+                            connecting_ticks = 0;
+                            wifi_retry_ticks = WIFI_RETRY_TICKS;
+                            state = NetState::ApConnecting { ssid: success.ssid.clone() };
+                            self.broadcast_state(&self.to_protocol_state(&state));
+                        }
+                    }
+                    if let Some(reply) = reply { let _ = reply.send(result); }
                 }
 
                 // AP init completion (oneshot, fires once)
@@ -1231,6 +1337,310 @@ fn connect_wifi_user(
     connect_wifi_inner(ssid, password, dhcp_hostname, true, ap_wanted, false)
 }
 
+fn valid_wifi_credentials(ssid: &str, password: &str) -> bool {
+    !ssid.is_empty()
+        && ssid.len() <= 32
+        && !ssid.contains('\0')
+        && (password.is_empty()
+            || ((8..=63).contains(&password.len())
+                && password.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+            || (password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+fn save_wifi_credentials(
+    path: &std::path::Path,
+    ssid: &str,
+    password: &str,
+    primary: bool,
+    success: &WifiProvisionSuccess,
+    deadline: std::time::Instant,
+    transaction: &std::sync::Mutex<ProvisionTransaction>,
+) -> std::result::Result<(), &'static str> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut cfg = encore_common::config::EncoreConfigFile::load(path).map_err(|_| "save_failed")?;
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text.parse::<toml::Value>().map_err(|_| "save_failed")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("save_failed"),
+    };
+    cfg.network.set_wifi_credentials(ssid, password, primary);
+    let mut original = match original {
+        Some(value) => value,
+        None => toml::Value::try_from(&cfg).map_err(|_| "save_failed")?,
+    };
+    merge_wifi_config(&mut original, &cfg.network)?;
+    let content = toml::to_string_pretty(&original).map_err(|_| "save_failed")?;
+    let parent = path.parent().ok_or("save_failed")?;
+    std::fs::create_dir_all(parent).map_err(|_| "save_failed")?;
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = parent.join(format!(
+        ".encore-wifi-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = || -> std::result::Result<(), &'static str> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|_| "save_failed")?;
+        file.write_all(content.as_bytes())
+            .map_err(|_| "save_failed")?;
+        file.sync_all().map_err(|_| "save_failed")?;
+        {
+            let mut transaction = transaction.lock().unwrap_or_else(|e| e.into_inner());
+            if transaction.cancelled || std::time::Instant::now() >= deadline {
+                return Err("timeout");
+            }
+            std::fs::rename(&tmp, path).map_err(|_| "save_failed")?;
+            transaction.committed = Some(success.clone());
+        }
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    } else {
+        sync_filesystems();
+    }
+    result
+}
+
+fn sync_filesystems() {
+    if let Ok(mut child) = std::process::Command::new("sync").spawn() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn merge_wifi_config(
+    original: &mut toml::Value,
+    network: &encore_common::config::NetworkConfig,
+) -> std::result::Result<(), &'static str> {
+    let table = original.as_table_mut().ok_or("save_failed")?;
+    let target = table
+        .entry("network")
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    let target = target.as_table_mut().ok_or("save_failed")?;
+    let updated = toml::Value::try_from(network).map_err(|_| "save_failed")?;
+    let updated = updated.as_table().ok_or("save_failed")?;
+    for key in ["wifi_ssid", "wifi_password", "fallback_networks"] {
+        if let Some(value) = updated.get(key) {
+            let mut value = value.clone();
+            if key == "fallback_networks" {
+                if let (Some(old), Some(new)) = (
+                    target.get(key).and_then(toml::Value::as_array),
+                    value.as_array_mut(),
+                ) {
+                    for item in new {
+                        let ssid = item.get("ssid").and_then(toml::Value::as_str);
+                        if let Some(previous) = old.iter().find(|old_item| {
+                            ssid.is_some()
+                                && old_item.get("ssid").and_then(toml::Value::as_str) == ssid
+                        }) {
+                            if let (Some(previous), Some(item)) =
+                                (previous.as_table(), item.as_table_mut())
+                            {
+                                for (key, value) in previous {
+                                    if key != "ssid" && key != "password" {
+                                        item.insert(key.clone(), value.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            target.insert(key.into(), value);
+        } else {
+            target.remove(key);
+        }
+    }
+    Ok(())
+}
+
+fn provision_wifi(
+    ssid: &str,
+    password: &str,
+    primary: bool,
+    connect_now: bool,
+    hostname: &str,
+    ap_wanted: bool,
+    deadline: std::time::Instant,
+    transaction: &std::sync::Mutex<ProvisionTransaction>,
+) -> std::result::Result<WifiProvisionSuccess, &'static str> {
+    let path = std::path::Path::new(CONFIG_PATH);
+    if !connect_now {
+        let success = WifiProvisionSuccess {
+            ssid: ssid.into(),
+            ip: None,
+        };
+        save_wifi_credentials(
+            path,
+            ssid,
+            password,
+            primary,
+            &success,
+            deadline,
+            transaction,
+        )?;
+        return Ok(success);
+    }
+
+    let wpa = WpaClient::connect_now().map_err(|_| "timeout")?;
+    struct RestoreAp(bool);
+    impl Drop for RestoreAp {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = ap::ensure_ap();
+            }
+        }
+    }
+    let mut restore_ap = RestoreAp(true);
+    let ap_lock = ap::acquire_restart_lock(std::time::Duration::from_secs(12));
+    ap::release_radio();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    let attempt = (|| {
+        if std::time::Instant::now() >= deadline {
+            return Err("timeout");
+        }
+        if wpa.scan().is_ok() {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if let Ok(results) = wpa.scan_results() {
+                if !results.iter().any(|network| network.ssid == ssid) {
+                    return Err("not_found");
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("timeout");
+        }
+        let monitor = wpa.monitor_events();
+        let selection = wpa
+            .begin_temporary_network(ssid, password)
+            .map_err(|_| "timeout")?;
+        // Keep the old selection until the new network is associated, has an IP,
+        // and its credentials are durably saved.
+        struct Rollback<'a> {
+            wpa: &'a WpaClient,
+            selection: Option<wpa::NetworkSelection>,
+            hostname: &'a str,
+        }
+        impl Drop for Rollback<'_> {
+            fn drop(&mut self) {
+                if let Some(ref selection) = self.selection {
+                    self.wpa.restore_selection(selection);
+                    let _ = run_dhcp(self.hostname);
+                }
+            }
+        }
+        let mut rollback = Rollback {
+            wpa: &wpa,
+            selection: Some(selection),
+            hostname,
+        };
+        let mut associated = false;
+        // Reserve time for DHCP before the overall provisioning deadline.
+        let association_deadline = deadline - std::time::Duration::from_secs(16);
+        while std::time::Instant::now() < association_deadline {
+            if monitor.as_ref().is_some_and(|m| m.wrong_password()) {
+                return Err("wrong_password");
+            }
+            if let Ok(status) = wpa.status() {
+                if status.wpa_state == "COMPLETED" && status.ssid.as_deref() == Some(ssid) {
+                    associated = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if !associated {
+            return Err("timeout");
+        }
+        // Do not mistake the previous network's DHCP address for a new lease.
+        let _ = std::process::Command::new("ip")
+            .args(["addr", "flush", "dev", "wlan0"])
+            .status();
+        if !run_dhcp_until(hostname, deadline) {
+            return Err("timeout");
+        }
+        let status = wpa.status().map_err(|_| "timeout")?;
+        if status.wpa_state != "COMPLETED"
+            || status.ssid.as_deref() != Some(ssid)
+            || std::time::Instant::now() >= deadline
+        {
+            return Err("timeout");
+        }
+        let ip = read_interface_ip("wlan0").ok_or("timeout")?;
+        let success = WifiProvisionSuccess {
+            ssid: ssid.into(),
+            ip: Some(ip),
+        };
+        save_wifi_credentials(
+            path,
+            ssid,
+            password,
+            primary,
+            &success,
+            deadline,
+            transaction,
+        )?;
+        wpa.commit_selection(rollback.selection.as_ref().unwrap());
+        rollback.selection = None;
+        refresh_rps();
+        update_resolv_conf();
+        Ok(success)
+    })();
+
+    drop(ap_lock);
+    if attempt.is_ok() {
+        let freq = wpa.connected_frequency().unwrap_or(0);
+        reconcile_ap(ssid, freq, ap_wanted, &wpa);
+        restore_ap.0 = false;
+    }
+
+    fn run_dhcp_until(hostname: &str, deadline: std::time::Instant) -> bool {
+        let Ok(mut child) = std::process::Command::new("dhcpcd")
+            .args(["wlan0", "--noarp", "-h", hostname, "--timeout", "15"])
+            .spawn()
+        else {
+            return false;
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    }
+    attempt
+}
+
 fn connect_wifi_inner(
     ssid: &str,
     password: &str,
@@ -1390,10 +1800,9 @@ fn connect_wifi_inner(
             .ok()
             .map(|r| r.into_iter().map(|n| n.ssid).collect());
         if let Some(visible) = visible {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                CONFIG_PATH,
-            ))
-            .unwrap_or_default();
+            let cfg =
+                encore_common::config::EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH))
+                    .unwrap_or_default();
             let primary = cfg.network.wifi_ssid.clone().unwrap_or_default();
             let mut candidates: Vec<(String, String)> = Vec::new();
             if !primary.is_empty() {
@@ -1511,34 +1920,7 @@ fn connect_wifi_inner(
             ssid, saved_primary
         );
     } else {
-        if !allow_fallback
-            && !saved_primary.is_empty()
-            && saved_primary != ssid
-            && !file_cfg
-                .network
-                .fallback_networks
-                .iter()
-                .any(|n| n.ssid == saved_primary)
-        {
-            // User moved the speaker to a new network (e.g. via the setup AP):
-            // remember the previous primary as a fallback so it is not lost.
-            info!(
-                "Network: keeping previous network '{}' as a saved fallback",
-                saved_primary
-            );
-            file_cfg
-                .network
-                .fallback_networks
-                .push(encore_common::config::WifiNetwork {
-                    ssid: saved_primary.clone(),
-                    password: file_cfg.network.wifi_password.clone(),
-                });
-        }
-        // If the user picked a saved fallback, it becomes the primary; drop it
-        // from the fallback list so it is not listed twice.
-        file_cfg.network.fallback_networks.retain(|n| n.ssid != ssid);
-        file_cfg.network.wifi_ssid = Some(ssid.to_string());
-        file_cfg.network.wifi_password = Some(password.to_string());
+        file_cfg.network.set_wifi_credentials(ssid, password, true);
     }
     match file_cfg.save(config_path) {
         Ok(()) => {
@@ -1668,6 +2050,118 @@ pub fn sanitize_hostname(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provision_validates_wifi_credentials() {
+        assert!(valid_wifi_credentials("café", ""));
+        assert!(valid_wifi_credentials("ssid", "abc\"\\def"));
+        assert!(valid_wifi_credentials("ssid", &"a".repeat(64)));
+        assert!(!valid_wifi_credentials("", "password"));
+        assert!(!valid_wifi_credentials(&"x".repeat(33), "password"));
+        assert!(!valid_wifi_credentials("ssid", "short"));
+        assert!(!valid_wifi_credentials("ssid", &"z".repeat(64)));
+        assert!(!valid_wifi_credentials("ssid", "invalid\npassword"));
+    }
+
+    #[test]
+    fn provision_preserves_unknown_config_and_primary() {
+        let mut original: toml::Value = r#"
+            [device]
+            name = "speaker"
+            custom = "keep"
+            [network]
+            wifi_ssid = "home"
+            wifi_password = "old-pass"
+            future_setting = 42
+            [[network.fallback_networks]]
+            ssid = "guest"
+            password = "old-guest"
+            extra = "keep"
+        "#
+        .parse()
+        .unwrap();
+        let mut network: encore_common::config::NetworkConfig =
+            original.get("network").unwrap().clone().try_into().unwrap();
+        network.set_wifi_credentials("guest", "new-pass", false);
+        merge_wifi_config(&mut original, &network).unwrap();
+        assert_eq!(original["network"]["wifi_ssid"].as_str(), Some("home"));
+        assert_eq!(original["network"]["future_setting"].as_integer(), Some(42));
+        assert_eq!(original["device"]["custom"].as_str(), Some("keep"));
+        assert_eq!(
+            original["network"]["fallback_networks"][0]["extra"].as_str(),
+            Some("keep")
+        );
+        assert_eq!(
+            original["network"]["fallback_networks"][0]["password"].as_str(),
+            Some("new-pass")
+        );
+    }
+
+    #[test]
+    fn connection_guard_excludes_overlapping_attempts() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = ConnectGuard::acquire(&flag).unwrap();
+        assert!(ConnectGuard::acquire(&flag).is_none());
+        drop(guard);
+        assert!(ConnectGuard::acquire(&flag).is_some());
+    }
+
+    #[test]
+    fn provisioning_save_is_atomic_and_respects_cancellation() {
+        struct TestFile(std::path::PathBuf);
+        impl Drop for TestFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = TestFile(format!(".network-provision-test-{}.toml", std::process::id()).into());
+        let success = WifiProvisionSuccess {
+            ssid: "guest".into(),
+            ip: None,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let transaction = std::sync::Mutex::new(ProvisionTransaction::default());
+        save_wifi_credentials(
+            &path.0,
+            "guest",
+            "password",
+            false,
+            &success,
+            deadline,
+            &transaction,
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(&path.0).unwrap();
+        let cfg = encore_common::config::EncoreConfigFile::load(&path.0).unwrap();
+        assert!(cfg.network.wifi_ssid.is_none());
+        assert_eq!(cfg.network.fallback_networks[0].ssid, "guest");
+
+        let cancelled = std::sync::Mutex::new(ProvisionTransaction {
+            cancelled: true,
+            committed: None,
+        });
+        assert_eq!(
+            save_wifi_credentials(
+                &path.0, "other", "password", true, &success, deadline, &cancelled
+            ),
+            Err("timeout")
+        );
+        assert_eq!(std::fs::read_to_string(&path.0).unwrap(), saved);
+        std::fs::write(&path.0, "[broken").unwrap();
+        assert_eq!(
+            save_wifi_credentials(
+                &path.0,
+                "other",
+                "password",
+                true,
+                &success,
+                deadline,
+                &transaction
+            ),
+            Err("save_failed")
+        );
+        assert_eq!(std::fs::read_to_string(&path.0).unwrap(), "[broken");
+    }
 
     #[test]
     fn sanitize_hostname_basic() {

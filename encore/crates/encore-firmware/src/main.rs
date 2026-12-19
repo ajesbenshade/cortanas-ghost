@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 mod audio;
+mod ble_gate;
 #[cfg(target_os = "linux")]
 mod bluetooth;
 mod crashlog;
@@ -505,8 +506,10 @@ async fn main() -> anyhow::Result<()> {
             ap_active.clone(),
             mdns_services,
         );
+        let ble_gate = Arc::new(ble_gate::BleGate::default());
+        let ble_network_state_cache = net_sub.network_state_cache();
         web.set_wifi_result_cache(net_sub.wifi_result_cache());
-        web.set_network_state_cache(net_sub.network_state_cache());
+        web.set_network_state_cache(ble_network_state_cache.clone());
         net_sub.set_discovery(mdns_discovery_tx, group_peer_id.clone());
         if let Some(ref tx) = led_tx {
             net_sub.set_led_tx(tx.clone());
@@ -640,6 +643,13 @@ async fn main() -> anyhow::Result<()> {
                     Some(ws_tx.clone()),
                 );
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
+                if cfg.bluetooth.ble_provisioning {
+                    bt_sub.enable_ble_provisioning(
+                        network_cmd_tx.clone(),
+                        ble_network_state_cache.clone(),
+                        ble_gate.clone(),
+                    );
+                }
                 bt_sub.set_suspend_rx(bt_suspend_rx);
                 bt_sub.set_group_tx(group_cmd_tx.clone());
                 bt_sub.set_bt_name_rx(bt_name_rx);
@@ -853,6 +863,7 @@ async fn main() -> anyhow::Result<()> {
             let audio_tx_btn = audio_cmd_tx.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
+            let ble_gate_btn = ble_gate.clone();
             let group_tx_btn = group_cmd_tx.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
@@ -886,6 +897,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         led::ButtonAction::WifiSetup => {
                             info!("Button: WiFi setup requested");
+                            ble_gate_btn.open_button();
                             let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
                         }
                         led::ButtonAction::BluetoothToggle => {
@@ -903,6 +915,7 @@ async fn main() -> anyhow::Result<()> {
             let ws_tx_route = ws_tx.clone();
             let group_tx = group_cmd_tx.clone();
             let debug_modes = mgr.debug_modes();
+            let ble_gate_dashboard = ble_gate.clone();
             tokio::spawn(async move {
                 use encore_common::protocol::{ClientMsg, EncoreConfig, ServerMsg};
                 let config_path = std::path::Path::new("/lsync/encore/config.toml");
@@ -1054,6 +1067,9 @@ async fn main() -> anyhow::Result<()> {
                             info!("ClientMsg: SetApRequested({})", on);
                             let _ =
                                 network_cmd_tx.try_send(network::NetworkCmd::SetApRequested(on));
+                        }
+                        ClientMsg::SetBleProvisioningWindow(on) => {
+                            ble_gate_dashboard.set_dashboard(on);
                         }
                         ClientMsg::RequestNetworkState => {
                             let _ = network_cmd_tx.try_send(network::NetworkCmd::RequestState);

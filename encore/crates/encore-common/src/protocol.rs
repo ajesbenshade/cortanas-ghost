@@ -751,6 +751,8 @@ pub enum ClientMsg {
     /// firmware reconfigures the single radio so AP+STA coexist on a non-DFS
     /// channel. JSON: `{"type":"SetApRequested","data":true}`.
     SetApRequested(bool),
+    /// Open a five-minute BLE provisioning window, or close the dashboard window.
+    SetBleProvisioningWindow(bool),
     SetDebugMode {
         subsystem: String,
         mode: DebugMode,
@@ -992,6 +994,7 @@ impl EncoreConfig {
                 // Config-file-only tuning knob: no dashboard field, so preserve
                 // it across SaveConfig instead of resetting it.
                 latency_target_ms: existing.bluetooth.latency_target_ms,
+                ble_provisioning: existing.bluetooth.ble_provisioning,
             },
             homeassistant: HomeAssistantConfig {
                 enabled: self.homeassistant_enabled,
@@ -1616,6 +1619,8 @@ mod tests {
                 ssid: "TestNet".into(),
                 password: "pass123".into(),
             }),
+            ClientMsg::SetBleProvisioningWindow(true),
+            ClientMsg::SetBleProvisioningWindow(false),
             ClientMsg::SetDebugMode {
                 subsystem: "audio".into(),
                 mode: DebugMode::Hold,
@@ -1754,6 +1759,7 @@ mod tests {
                 discoverable: false,
                 mesh_enabled: false,
                 latency_target_ms: 0,
+                ble_provisioning: true,
             },
             homeassistant: crate::config::HomeAssistantConfig {
                 enabled: true,
@@ -2346,6 +2352,10 @@ mod tests {
                 cache_path: Some("/lsync/spotify-cache".into()),
                 ..Default::default()
             },
+            bluetooth: BluetoothConfig {
+                ble_provisioning: false,
+                ..Default::default()
+            },
             group: GroupConfig {
                 peer_id: Some("uuid-abc-123".into()),
                 party_mode: true,
@@ -2365,6 +2375,7 @@ mod tests {
         assert_eq!(merged.audio.idle_timeout_secs, 17);
         assert_eq!(merged.audio.standby_timeout_secs, 123);
         assert!(merged.audio.dsp_power_gate);
+        assert!(!merged.bluetooth.ble_provisioning);
         // Spotify cache_path is not in the protocol, so it must be preserved.
         assert_eq!(
             merged.spotify.cache_path.as_deref(),

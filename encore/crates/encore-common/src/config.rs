@@ -322,7 +322,7 @@ impl Default for SpotifyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BluetoothConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -338,6 +338,21 @@ pub struct BluetoothConfig {
     /// out link jitter. 0 (or absent) = the built-in default.
     #[serde(default)]
     pub latency_target_ms: u16,
+    /// Allow provisioning over Bluetooth Low Energy.
+    #[serde(default = "default_true")]
+    pub ble_provisioning: bool,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            discoverable: false,
+            mesh_enabled: false,
+            latency_target_ms: 0,
+            ble_provisioning: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -391,6 +406,60 @@ pub fn ap_ssid_is_valid(ssid: &str) -> bool {
     (1..=32).contains(&ssid.len())
         && ssid.is_ascii()
         && !ssid.chars().any(|c| c == '\n' || c == '\r')
+}
+
+impl NetworkConfig {
+    /// Update saved credentials without I/O.
+    ///
+    /// With `primary` false, update the existing primary's password if its SSID
+    /// matches, or upsert a fallback without changing the primary otherwise.
+    /// With `primary` true, retain a different, non-empty previous primary as a
+    /// fallback unless already saved. Remove a promoted SSID from the fallbacks.
+    pub fn set_wifi_credentials(&mut self, ssid: &str, password: &str, primary: bool) {
+        let saved_primary = self.wifi_ssid.as_deref().unwrap_or_default();
+        if !primary {
+            if self.wifi_ssid.as_deref() == Some(ssid) {
+                self.wifi_password = Some(password.to_string());
+                self.fallback_networks.retain(|n| n.ssid != ssid);
+            } else if let Some(index) = self.fallback_networks.iter().position(|n| n.ssid == ssid) {
+                self.fallback_networks[index].password = Some(password.to_string());
+                let mut first = true;
+                self.fallback_networks.retain(|n| {
+                    if n.ssid != ssid {
+                        true
+                    } else if first {
+                        first = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            } else {
+                self.fallback_networks.push(WifiNetwork {
+                    ssid: ssid.to_string(),
+                    password: Some(password.to_string()),
+                });
+            }
+            return;
+        }
+
+        if !saved_primary.is_empty()
+            && saved_primary != ssid
+            && !self
+                .fallback_networks
+                .iter()
+                .any(|n| n.ssid == saved_primary)
+        {
+            self.fallback_networks.push(WifiNetwork {
+                ssid: saved_primary.to_string(),
+                password: self.wifi_password.clone(),
+            });
+        }
+
+        self.fallback_networks.retain(|n| n.ssid != ssid);
+        self.wifi_ssid = Some(ssid.to_string());
+        self.wifi_password = Some(password.to_string());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,6 +597,7 @@ impl Default for EncoreConfigFile {
                 discoverable: true,
                 mesh_enabled: false,
                 latency_target_ms: 0, // 0 = firmware default
+                ble_provisioning: true,
             },
             homeassistant: HomeAssistantConfig::default(),
             wyoming: WyomingConfig::default(),
@@ -593,6 +663,151 @@ impl EncoreConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wifi(ssid: &str, password: Option<&str>) -> WifiNetwork {
+        WifiNetwork {
+            ssid: ssid.into(),
+            password: password.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn wifi_manual_switch_promotes_fallback_and_preserves_other_config() {
+        let mut cfg = EncoreConfigFile::default();
+        cfg.device.name = "Living room".into();
+        cfg.vpn.enabled = true;
+        cfg.vpn.private_key = Some("vpn-key".into());
+        cfg.network.ap_keep_alive = false;
+        cfg.network.ap_ssid = Some("setup".into());
+        cfg.network.ap_password = Some("ap-password".into());
+        cfg.network.wifi_ssid = Some("old".into());
+        cfg.network.wifi_password = None;
+        cfg.network.fallback_networks = vec![
+            wifi("new", Some("stale")),
+            wifi("other", Some("other-pass")),
+            wifi("new", None),
+        ];
+        let before = serde_json::to_value(&cfg).unwrap();
+
+        cfg.network.set_wifi_credentials("new", "new-pass", true);
+
+        assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("new"));
+        assert_eq!(cfg.network.wifi_password.as_deref(), Some("new-pass"));
+        assert_eq!(
+            cfg.network.fallback_networks,
+            vec![wifi("other", Some("other-pass")), wifi("old", None)]
+        );
+        let mut after = serde_json::to_value(&cfg).unwrap();
+        after["network"]["wifi_ssid"] = before["network"]["wifi_ssid"].clone();
+        after["network"]["wifi_password"] = before["network"]["wifi_password"].clone();
+        after["network"]["fallback_networks"] = before["network"]["fallback_networks"].clone();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn wifi_manual_update_avoids_duplicate_previous_primary() {
+        let mut network = NetworkConfig {
+            wifi_ssid: Some("old".into()),
+            wifi_password: Some("old-pass".into()),
+            fallback_networks: vec![wifi("old", Some("saved-pass"))],
+            ..Default::default()
+        };
+        network.set_wifi_credentials("new", "", true);
+        assert_eq!(network.wifi_password.as_deref(), Some(""));
+        assert_eq!(
+            network.fallback_networks,
+            vec![wifi("old", Some("saved-pass"))]
+        );
+
+        network.set_wifi_credentials("new", "updated", true);
+        assert_eq!(network.wifi_password.as_deref(), Some("updated"));
+        assert_eq!(network.fallback_networks.len(), 1);
+    }
+
+    #[test]
+    fn wifi_manual_switch_without_primary_does_not_save_empty_ssid() {
+        for primary in [None, Some(String::new())] {
+            let mut network = NetworkConfig {
+                wifi_ssid: primary,
+                wifi_password: Some("orphaned".into()),
+                ..Default::default()
+            };
+            network.set_wifi_credentials("new", "pass", true);
+            assert_eq!(network.wifi_ssid.as_deref(), Some("new"));
+            assert!(network.fallback_networks.is_empty());
+        }
+    }
+
+    #[test]
+    fn wifi_non_primary_adds_or_updates_fallback_without_changing_primary() {
+        let mut network = NetworkConfig {
+            wifi_ssid: Some("primary".into()),
+            wifi_password: Some("primary-pass".into()),
+            fallback_networks: vec![wifi("fallback", Some("stale-pass")), wifi("fallback", None)],
+            ..Default::default()
+        };
+        network.set_wifi_credentials("fallback", "updated-pass", false);
+        network.set_wifi_credentials("new-fallback", "new-pass", false);
+        assert_eq!(network.wifi_ssid.as_deref(), Some("primary"));
+        assert_eq!(network.wifi_password.as_deref(), Some("primary-pass"));
+        assert_eq!(
+            network.fallback_networks,
+            vec![
+                wifi("fallback", Some("updated-pass")),
+                wifi("new-fallback", Some("new-pass")),
+            ]
+        );
+    }
+
+    #[test]
+    fn wifi_non_primary_preserves_primary_network_and_adds_unknown_as_fallback() {
+        let mut network = NetworkConfig {
+            wifi_ssid: Some("primary".into()),
+            wifi_password: Some("old-pass".into()),
+            fallback_networks: vec![wifi("other", None), wifi("primary", Some("stale"))],
+            ..Default::default()
+        };
+        network.set_wifi_credentials("primary", "updated", false);
+        network.set_wifi_credentials("unknown", "pass", false);
+        assert_eq!(network.wifi_ssid.as_deref(), Some("primary"));
+        assert_eq!(network.wifi_password.as_deref(), Some("updated"));
+        assert_eq!(
+            network.fallback_networks,
+            vec![wifi("other", None), wifi("unknown", Some("pass"))]
+        );
+    }
+
+    #[test]
+    fn wifi_non_primary_without_primary_adds_fallback() {
+        for primary in [None, Some(String::new())] {
+            let mut network = NetworkConfig {
+                wifi_ssid: primary.clone(),
+                wifi_password: Some("orphaned".into()),
+                ..Default::default()
+            };
+            network.set_wifi_credentials("new", "pass", false);
+            network.set_wifi_credentials("new", "updated", false);
+            assert_eq!(network.wifi_ssid, primary);
+            assert_eq!(network.wifi_password.as_deref(), Some("orphaned"));
+            assert_eq!(
+                network.fallback_networks,
+                vec![wifi("new", Some("updated"))]
+            );
+        }
+    }
+
+    #[test]
+    fn bluetooth_ble_provisioning_defaults_to_enabled() {
+        assert!(BluetoothConfig::default().ble_provisioning);
+        assert!(EncoreConfigFile::default().bluetooth.ble_provisioning);
+        let config: EncoreConfigFile = serde_json::from_str("{}").unwrap();
+        let absent: BluetoothConfig = serde_json::from_str("{}").unwrap();
+        let disabled: BluetoothConfig =
+            serde_json::from_str(r#"{"ble_provisioning":false}"#).unwrap();
+        assert!(config.bluetooth.ble_provisioning);
+        assert!(absent.ble_provisioning);
+        assert!(!disabled.ble_provisioning);
+    }
 
     #[test]
     fn drc_config_to_state_applies_single_band() {
@@ -770,6 +985,7 @@ mqtt_port = 1883
                 discoverable: false,
                 mesh_enabled: false,
                 latency_target_ms: 0,
+                ble_provisioning: true,
             },
             homeassistant: HomeAssistantConfig {
                 enabled: true,

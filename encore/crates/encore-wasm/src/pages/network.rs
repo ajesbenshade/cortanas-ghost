@@ -22,6 +22,30 @@ pub fn render(container: &web_sys::Element) {
     dom::append(&wifi_card, &wifi_body);
     dom::append(container, &wifi_card);
 
+    let ble_card = dom::create_div();
+    dom::set_class(&ble_card, "card");
+    let ble_title = dom::el("div", "card-title", Some("BLE Provisioning"));
+    dom::append(&ble_card, &ble_title);
+    let ble_hint = dom::el(
+        "div",
+        "text-muted text-sm",
+        Some("Open a five-minute provisioning window, or close the dashboard window. Recovery access may remain available."),
+    );
+    dom::set_style(&ble_hint, "margin-bottom", "12px");
+    dom::append(&ble_card, &ble_hint);
+    let ble_open = dom::el("button", "btn", Some("Open for 5 minutes"));
+    dom::on_click(&ble_open, || {
+        crate::ws::send_msg(&ClientMsg::SetBleProvisioningWindow(true));
+    });
+    dom::append(&ble_card, &ble_open);
+    let ble_close = dom::el("button", "btn", Some("Close dashboard window"));
+    dom::set_style(&ble_close, "margin-left", "8px");
+    dom::on_click(&ble_close, || {
+        crate::ws::send_msg(&ClientMsg::SetBleProvisioningWindow(false));
+    });
+    dom::append(&ble_card, &ble_close);
+    dom::append(container, &ble_card);
+
     // ── Result Banner (hidden initially) ──
     let banner = dom::create_div();
     banner.set_id("wifi-result-banner");
