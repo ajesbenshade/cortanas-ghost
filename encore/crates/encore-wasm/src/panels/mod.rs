@@ -178,6 +178,11 @@ fn render_reboot(container: &web_sys::Element) {
 
             let opts = web_sys::RequestInit::new();
             opts.set_method("POST");
+            let headers = web_sys::Headers::new().unwrap();
+            if let Some(authorization) = dom::admin_authorization() {
+                headers.set("Authorization", &authorization).ok();
+            }
+            opts.set_headers(&headers);
             if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
                 let _ = JsFuture::from(window.fetch_with_request(&req)).await;
             }
@@ -247,6 +252,12 @@ fn render_factory_reset(container: &web_sys::Element) {
 
                     let opts = web_sys::RequestInit::new();
                     opts.set_method("POST");
+                    let headers = web_sys::Headers::new().unwrap();
+                    if let Some(authorization) = dom::admin_authorization() {
+                        headers.set("Authorization", &authorization).ok();
+                    }
+                    opts.set_headers(&headers);
+                    dom::clear_admin_token();
                     if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
                         let _ = JsFuture::from(window.fetch_with_request(&req)).await;
                     }

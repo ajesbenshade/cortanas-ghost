@@ -3,12 +3,19 @@ set -euo pipefail
 . "$(dirname "$0")/../common.sh"
 DEVICE_IP="${1:-$ENCORE_DEVICE_IP}"
 SSH="ssh $ENCORE_SSH_OPTS -o ConnectTimeout=10 root@$DEVICE_IP"
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-BINARY="$REPO_ROOT/encore/target/armv7-unknown-linux-musleabihf/release/encore-firmware"
-echo "=== Uploading encore binary ($(wc -c < $BINARY) bytes) ==="
-cat "$BINARY" | $SSH 'cat > /run/encore_next'
-echo "=== Staging as encore_next ==="
-$SSH 'rm -f /lsync/encore/encore_next; cp /run/encore_next /lsync/encore/encore_next && sync && ls -la /lsync/encore/encore_next'
+PACKAGE="${ENCORE_UPDATE_PACKAGE:-}"
+if [ -z "$PACKAGE" ]; then
+    echo "ERROR: ENCORE_UPDATE_PACKAGE must point to a signed .encorepkg file" >&2
+    exit 2
+fi
+[ -f "$PACKAGE" ] || {
+    echo "ERROR: update package not found: $PACKAGE" >&2
+    exit 2
+}
+echo "=== Uploading signed update ($(wc -c < "$PACKAGE") bytes) ==="
+cat "$PACKAGE" | $SSH 'cat > /run/encore_next.encorepkg'
+echo "=== Staging signed update ==="
+$SSH 'rm -f /lsync/encore/encore_next.encorepkg; cp /run/encore_next.encorepkg /lsync/encore/encore_next.encorepkg && sync && ls -la /lsync/encore/encore_next.encorepkg'
 echo "=== Rebooting ==="
 $SSH 'reboot' || true
 echo "Done. Device will boot with new binary."

@@ -12,10 +12,13 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
-const OTA_NEXT_PATH: &str = "/lsync/encore/encore_next";
+const OTA_PACKAGE_PATH: &str = "/lsync/encore/encore_next.encorepkg";
 pub const MAX_UPDATE_SIZE: usize = 16 * 1024 * 1024; // 16 MB
+pub const MAX_UPDATE_PACKAGE_SIZE: usize = MAX_UPDATE_SIZE + 128;
+const FIRMWARE_PACKAGE_PATH: &str = "/run/firmware_upload.encorepkg";
 const FIRMWARE_STAGING_PATH: &str = "/run/firmware_upload.squashfs";
 const ROOTFS_MAX: usize = 84_824_064; // 84.8 MB — NAND partition limit
+const ROOTFS_PACKAGE_MAX: usize = ROOTFS_MAX + 128;
 
 /// GET /api/setup — returns setup mode status.
 /// Dashboard uses this to redirect to the setup wizard on first boot.
@@ -27,6 +30,14 @@ pub async fn setup_handler() -> Json<Value> {
 /// POST /api/setup/complete — finalize first-boot setup.
 /// Creates the config file with device name and protected AP credentials.
 pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let path = std::path::Path::new(CONFIG_PATH);
+    if std::path::Path::new(super::auth::ADMIN_TOKEN_PATH).exists() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "setup is already complete" })),
+        );
+    }
+
     let device_name = body
         .get("device_name")
         .and_then(|v| v.as_str())
@@ -54,18 +65,32 @@ pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Jso
     );
 
     // Load existing config (may have WiFi creds from SetWifi during setup)
-    let path = std::path::Path::new(CONFIG_PATH);
     let mut cfg = EncoreConfigFile::load(path).unwrap_or_default();
     cfg.device.name = device_name;
     cfg.network.ap_keep_alive = ap_keep_alive;
     cfg.network.ap_password = Some(ap_password);
 
+    let admin_token = match super::auth::issue_setup_token() {
+        Ok(token) => token,
+        Err(e) => {
+            warn!("Setup: administrator token provisioning failed: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "administrator credential provisioning failed" })),
+            );
+        }
+    };
+
     match cfg.save(path) {
         Ok(()) => {
             info!("Setup: config saved to {}", CONFIG_PATH);
-            (StatusCode::OK, Json(json!({ "status": "complete" })))
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "complete", "admin_token": admin_token })),
+            )
         }
         Err(e) => {
+            super::auth::remove_admin_token();
             warn!("Setup: config save failed: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -713,6 +738,7 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
     use std::process::Command;
 
     let _ = std::fs::remove_file("/lsync/encore/config.toml");
+    super::auth::remove_admin_token();
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
     let _ = Command::new("sync").output();
 
@@ -759,12 +785,11 @@ fn validate_arm_elf(b: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// POST /api/update — upload a new Encore binary, stage for next boot, reboot.
+/// POST /api/update — upload a signed Encore binary package for next boot.
 ///
-/// Accepts the raw binary as the request body. Stages to
-/// /lsync/encore/encore_next (writable yaffs2 partition). The boot script
-/// (mount_partition.sh) promotes it to /lsync/encore/encore on the next boot,
-/// which the supervisor runs in preference to the rootfs-baked /usr/bin/encore.
+/// The signature and payload digest are checked before staging. At boot the
+/// rootfs-baked verifier repeats both checks before extracting and promoting the
+/// binary, so untrusted writes to /lsync cannot become executable.
 pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
     let size = body.len();
     info!("OTA: received {} bytes", size);
@@ -775,18 +800,36 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
             Json(json!({"error": "file too small"})),
         );
     }
-    if size > MAX_UPDATE_SIZE {
+    if size > MAX_UPDATE_PACKAGE_SIZE {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "file too large", "max": MAX_UPDATE_SIZE})),
+            Json(json!({"error": "file too large", "max": MAX_UPDATE_PACKAGE_SIZE})),
         );
     }
 
-    // Validate the full ELF header, not just the 4-byte magic. A flaky upload or
-    // a wrong-arch file can pass a magic-only check and then crash on exec; the
-    // supervisor would recover, but rejecting it here is cheaper and clearer.
-    if let Err(reason) = validate_arm_elf(&body) {
-        warn!("OTA: rejected upload: {}", reason);
+    let verified = match crate::update_package::verify_package_bytes(
+        &body,
+        crate::update_package::ArtifactKind::EncoreBinary,
+        std::path::Path::new(crate::update_package::SEQUENCE_PATH),
+    ) {
+        Ok(package) => package,
+        Err(e) => {
+            warn!("OTA: rejected update package: {}", e);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid or untrusted update package"})),
+            );
+        }
+    };
+
+    if verified.payload.len() > MAX_UPDATE_SIZE {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "binary too large", "max": MAX_UPDATE_SIZE})),
+        );
+    }
+    if let Err(reason) = validate_arm_elf(verified.payload) {
+        warn!("OTA: rejected binary payload: {}", reason);
         return (StatusCode::BAD_REQUEST, Json(json!({"error": reason})));
     }
 
@@ -799,28 +842,26 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
         );
     }
 
-    // Write to staging path on writable /lsync partition
-    if let Err(e) = std::fs::write(OTA_NEXT_PATH, &body) {
-        warn!("OTA: write failed: {}", e);
+    let staged_tmp = format!("{OTA_PACKAGE_PATH}.tmp");
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&staged_tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        std::fs::rename(&staged_tmp, OTA_PACKAGE_PATH)
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&staged_tmp);
+        warn!("OTA: package write failed: {}", e);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "write failed"})),
         );
     }
 
-    // Set executable permissions
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        if let Err(e) = std::fs::set_permissions(OTA_NEXT_PATH, perms) {
-            warn!("OTA: chmod failed: {}", e);
-        }
-    }
-
     info!(
         "OTA: staged {} bytes to {}, rebooting in 3s",
-        size, OTA_NEXT_PATH
+        size, OTA_PACKAGE_PATH
     );
 
     // Reboot after a delay so the response can be sent
@@ -842,11 +883,11 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
 
 // ── Rootfs flash ──
 
-/// POST /api/firmware/flash — upload a SquashFS rootfs, flash to NAND, reboot.
+/// POST /api/firmware/flash — verify a signed SquashFS package, flash, reboot.
 ///
-/// Streams the body to /run/firmware_upload.squashfs (tmpfs) to avoid holding
-/// 85 MB in RAM on a 512 MB device. Validates SquashFS magic, size-checks
-/// against the NAND partition limit, then calls `flash_image rootfs <path>`.
+/// Streams the package to tmpfs to avoid holding 85 MB in RAM on a 512 MB
+/// device. The signature, anti-rollback sequence, digest, and SquashFS magic are
+/// verified before `flash_image` is invoked.
 pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json<Value>) {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -856,7 +897,7 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
     let mut stream = body.into_data_stream();
 
     // Create staging file on tmpfs (RAM-backed, no NAND wear)
-    let file = match tokio::fs::File::create(FIRMWARE_STAGING_PATH).await {
+    let file = match tokio::fs::File::create(FIRMWARE_PACKAGE_PATH).await {
         Ok(f) => f,
         Err(e) => {
             warn!("Firmware: failed to create staging file: {}", e);
@@ -877,7 +918,7 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
             Ok(c) => c,
             Err(e) => {
                 warn!("Firmware: body read error: {}", e);
-                let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+                let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({"error": format!("upload read error: {}", e)})),
@@ -885,17 +926,18 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
             }
         };
 
-        // Validate SquashFS magic from the first 4 bytes
+        // Package magic is checked here only for a fast failure; the complete
+        // signature and payload digest are verified after the upload finishes.
         if !magic_checked {
             let needed = 4 - magic_buf.len();
             let take = chunk.len().min(needed);
             magic_buf.extend_from_slice(&chunk[..take]);
             if magic_buf.len() >= 4 {
-                if &magic_buf[..4] != b"hsqs" {
-                    let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+                if &magic_buf[..4] != b"ENCO" {
+                    let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(json!({"error": "not a valid SquashFS image (bad magic)"})),
+                        Json(json!({"error": "not a signed Encore update package"})),
                     );
                 }
                 magic_checked = true;
@@ -903,17 +945,17 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
         }
 
         total += chunk.len();
-        if total > ROOTFS_MAX {
-            let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+        if total > ROOTFS_PACKAGE_MAX {
+            let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "file too large", "max": ROOTFS_MAX})),
+                Json(json!({"error": "file too large", "max": ROOTFS_PACKAGE_MAX})),
             );
         }
 
         if let Err(e) = writer.write_all(&chunk).await {
             warn!("Firmware: write error: {}", e);
-            let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+            let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": format!("disk write failed: {}", e)})),
@@ -923,7 +965,7 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
 
     if let Err(e) = writer.flush().await {
         warn!("Firmware: flush failed: {}", e);
-        let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+        let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("flush failed: {}", e)})),
@@ -932,7 +974,7 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
     drop(writer);
 
     if total < 1000 {
-        let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+        let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "file too small"})),
@@ -947,10 +989,40 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
         );
     }
 
-    info!(
-        "Firmware: {} bytes written to staging, flashing rootfs",
-        total
-    );
+    let verified_sequence = match crate::update_package::verify_and_extract_file(
+        std::path::Path::new(FIRMWARE_PACKAGE_PATH),
+        std::path::Path::new(FIRMWARE_STAGING_PATH),
+        crate::update_package::ArtifactKind::RootfsSquashFs,
+        std::path::Path::new(crate::update_package::SEQUENCE_PATH),
+    ) {
+        Ok(sequence) => sequence,
+        Err(e) => {
+            warn!("Firmware: rejected update package: {}", e);
+            let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid or untrusted update package"})),
+            );
+        }
+    };
+    let _ = tokio::fs::remove_file(FIRMWARE_PACKAGE_PATH).await;
+
+    let squashfs_magic = match tokio::fs::File::open(FIRMWARE_STAGING_PATH).await {
+        Ok(mut file) => {
+            use tokio::io::AsyncReadExt;
+            let mut magic = [0u8; 4];
+            file.read_exact(&mut magic).await.map(|_| magic)
+        }
+        Err(e) => Err(e),
+    };
+    if !matches!(squashfs_magic, Ok(magic) if &magic == b"hsqs") {
+        let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "signed payload is not a SquashFS image"})),
+        );
+    }
+    info!("Firmware: verified {} bytes, flashing rootfs", total);
 
     // Flash to NAND via stock flash_image utility
     let output = tokio::task::spawn_blocking(|| {
@@ -988,6 +1060,17 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
                 info!("Firmware: flash_image output: {}", combined.trim());
             }
             info!("Firmware: flash_image succeeded");
+            if let Err(e) = crate::update_package::commit_sequence(
+                verified_sequence,
+                std::path::Path::new(crate::update_package::SEQUENCE_PATH),
+            ) {
+                warn!("Firmware: failed to commit update sequence: {}", e);
+                let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to commit update state"})),
+                );
+            }
         }
         Ok(Err(e)) => {
             warn!("Firmware: flash_image not found: {}", e);

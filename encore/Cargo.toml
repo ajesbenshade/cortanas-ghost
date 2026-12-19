@@ -51,6 +51,8 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring",
 time = "0.3"
 # Already in the build through rcgen; used directly to read certificate dates.
 x509-parser = { version = "0.18", default-features = false }
+ring = "0.17"
+subtle = "2.6"
 
 [profile.dev]
 panic = "unwind"

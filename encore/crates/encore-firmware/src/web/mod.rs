@@ -10,6 +10,7 @@
 //! 1Hz system telemetry broadcast. Captive portal redirect when in AP mode.
 
 pub mod api;
+mod auth;
 mod certstore;
 mod fallback;
 pub mod tls;
@@ -167,6 +168,16 @@ impl Subsystem for WebSubsystem {
     async fn run(&mut self, ctx: SubsystemContext) -> Result<()> {
         ctx.health.set_state(SubsystemState::Running);
 
+        // Existing installations need a credential for the newly protected
+        // management APIs. Provision it on-device; it is only retrievable over
+        // the physically attached USB link. First-time setup issues its token
+        // directly to the setup client.
+        if std::path::Path::new(CONFIG_PATH).exists() {
+            if let Err(e) = auth::ensure_admin_token() {
+                warn!("Web: administrator credential provisioning failed: {}", e);
+            }
+        }
+
         let ws_tx = self
             .ws_tx_pre
             .take()
@@ -262,8 +273,9 @@ impl Subsystem for WebSubsystem {
             )
             .route(
                 "/api/update",
-                post(api::update_handler)
-                    .layer(axum::extract::DefaultBodyLimit::max(api::MAX_UPDATE_SIZE)),
+                post(api::update_handler).layer(axum::extract::DefaultBodyLimit::max(
+                    api::MAX_UPDATE_PACKAGE_SIZE,
+                )),
             )
             .route(
                 "/api/firmware/flash",
@@ -272,6 +284,7 @@ impl Subsystem for WebSubsystem {
             .route("/api/wifi/scan", get(api::wifi_scan_handler))
             .route("/api/reboot", post(api::reboot_handler))
             .route("/api/factory-reset", post(api::factory_reset_handler))
+            .route("/api/admin/token", get(auth::admin_token_handler))
             .route(
                 "/api/music/status",
                 get(crate::music::get_status_handler).post(crate::music::status_handler),
@@ -292,6 +305,7 @@ impl Subsystem for WebSubsystem {
         // the nested debug API and the WebSocket upgrade (which CORS alone
         // never protects).
         let app = app
+            .layer(axum::middleware::from_fn(auth::require_admin))
             .layer(axum::middleware::from_fn(origin_gate))
             .layer(cors_layer());
 
@@ -625,8 +639,9 @@ async fn run_http_portal(
         )
         .route(
             "/api/update",
-            post(api::update_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(api::MAX_UPDATE_SIZE)),
+            post(api::update_handler).layer(axum::extract::DefaultBodyLimit::max(
+                api::MAX_UPDATE_PACKAGE_SIZE,
+            )),
         )
         .route(
             "/api/firmware/flash",
@@ -635,6 +650,7 @@ async fn run_http_portal(
         .route("/api/wifi/scan", get(api::wifi_scan_handler))
         .route("/api/reboot", post(api::reboot_handler))
         .route("/api/factory-reset", post(api::factory_reset_handler))
+        .route("/api/admin/token", get(auth::admin_token_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
         .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)
@@ -650,6 +666,7 @@ async fn run_http_portal(
     }
 
     let http_app = http_app
+        .layer(axum::middleware::from_fn(auth::reject_cleartext_management))
         .layer(axum::middleware::from_fn(move |req, next| {
             http_local_gate(req, next, https_port)
         }))
@@ -746,14 +763,13 @@ async fn portal_fallback(
 
 // ── Cross-origin policy ─────────────────────────────────────────────────
 //
-// The API has no auth — LAN reachability is the trust boundary — so the one
-// control against a hostile web page riding the user's browser is the Origin
-// header: attacker-visible but not forgeable from a page. Two pieces:
+// Privileged routes use a per-device administrator token, while read-only
+// routes remain available to the dashboard. Origin policy is defense in depth
+// against hostile browser pages. Two pieces:
 //
 // - `origin_gate` rejects browser requests from unknown origins server-side.
-//   This is what actually protects /ws (WebSocket upgrades ignore CORS) and
-//   state-changing simple POSTs like /api/update (CORS never blocks the
-//   request from being sent, only the response from being read).
+//   WebSocket commands still authenticate independently because the browser
+//   WebSocket API cannot attach the REST Authorization header.
 // - `cors_layer` mirrors only allowlisted origins, replacing the old
 //   `CorsLayer::permissive()` that let any page read API responses.
 
@@ -820,7 +836,7 @@ fn cors_layer() -> CorsLayer {
             origin.to_str().is_ok_and(|o| origin_allowed(o, host))
         }))
         .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-        .allow_headers([header::CONTENT_TYPE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
 /// Check if a request path is a known captive portal detection probe.

@@ -111,22 +111,23 @@ The web subsystem exposes a REST API on HTTPS port 443. Port 80 serves the same
 routes only to peers on the AP subnet (192.168.43.0/24) or the USB RNDIS link
 (10.55.55.0/24), where a self-signed cert would strand the browser; every other
 client gets `/ca.crt` plus a 308 redirect to HTTPS, so the API never runs in
-cleartext on the LAN. The API has no authentication, so browser requests from
-origins other than the device itself, the desktop app, or localhost are
-rejected, and CORS is limited to that same allowlist.
+cleartext on the LAN. Privileged state-changing endpoints require a per-device
+administrator bearer token and are rejected outright over cleartext HTTP. The
+token is issued during first-time setup or retrieved over the physical USB link
+for migrated devices. Browser-origin checks and CORS remain defense in depth.
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/api/system` | GET | System metrics (uptime, CPU, memory, firmware version) |
 | `/api/config` | GET | Read config file (passwords and VPN keys are redacted) |
-| `/api/config` | POST | Save config file (absent or blank secrets keep their stored value) |
+| `/api/config` | POST | Save config file (administrator authorization required) |
 | `/api/logs` | GET | Log history as JSON array |
 | `/api/crashes` | GET | All crash reports |
 | `/api/crashes/{subsystem}` | GET | Last crash for a subsystem |
 | `/api/wifi/scan` | GET | Trigger WiFi scan |
-| `/api/update` | POST | Upload Encore binary (staged to `/lsync/encore/encore_next`) |
-| `/api/firmware/flash` | POST | Upload SquashFS rootfs and flash to NAND |
-| `/api/reboot` | POST | Sync filesystems and reboot |
+| `/api/update` | POST | Verify and stage a signed Encore package |
+| `/api/firmware/flash` | POST | Verify and flash a signed SquashFS package |
+| `/api/reboot` | POST | Sync filesystems and reboot (administrator authorization required) |
 | `/api/setup` | GET | Check setup mode status |
 | `/api/setup/complete` | POST | Finalize first-boot setup |
 | `/ca.crt` | GET | Download TLS CA certificate |
