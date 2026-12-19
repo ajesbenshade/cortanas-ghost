@@ -92,6 +92,7 @@ pub fn render(container: &web_sys::Element) {
     // ── Backlit dial bar: tick-textured panel + needle + station radiogroup. ──
     let bar = dom::create_div();
     dom::set_class(&bar, "tuner-bar");
+    dom::set_style(&bar, "--stations", &STATIONS.len().to_string());
 
     // Tick texture layer (decorative; the repeating gradient lives in CSS).
     let ticks = dom::create_div();

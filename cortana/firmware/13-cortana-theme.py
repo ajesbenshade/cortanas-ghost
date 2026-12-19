@@ -4,8 +4,8 @@ Run on a clean checkout (it edits the stock text); running it twice is harmless.
 
   * palette.rs: the gold accent constants become holographic blue
   * brand/cortana.rs + cortana.css: an override stylesheet layered last
-    (navy surfaces, hex grid, scan lines, corner-bracket cards, glow)
-  * web/fonts: Rajdhani (SIL OFL), subset to Latin, for headings
+    (ink and porcelain surfaces, layered ridgelines, illuminated dial)
+  * web/fonts: Rajdhani (SIL OFL), subset to Latin, for legacy themes
   * index.html / manifest.json: loading screen colors and the name
   * the name "Cortana's Ghost" in the logo, About page and setup, crediting
     Encore; the update checker looks at this project's releases
@@ -80,7 +80,7 @@ for rs in sorted((wasm / "graphics").glob("*.rs")):
 # ── Override stylesheet, injected after everything else ──
 shutil.copy(here / "cortana-theme.css", wasm / "brand/cortana.css")
 (wasm / "brand/cortana.rs").write_text(
-    "//! Cortana theme (invoke-flash/13-cortana-theme.py): blue holographic overrides\n"
+    "//! Cortana theme (invoke-flash/13-cortana-theme.py): ink and porcelain surfaces\n"
     "//! and effects, injected after every other stylesheet.\n\n"
     'pub const CSS: &str = include_str!("cortana.css");\n')
 mod_rs = wasm / "brand/mod.rs"
@@ -137,16 +137,16 @@ edit(web / "index.html", [
     ("<title>Encore</title>", "<title>Cortana's Ghost</title>"),
     (".brand{font-size:28px;font-weight:300;letter-spacing:6px;",
      ".brand{font-size:22px;font-weight:300;letter-spacing:5px;"),
-    ('content="#0a0a0a"', 'content="#050b14"'),
-    ('content="#F5F2ED"', 'content="#eaf4fa"'),
-    ("body{background:#0a0a0a;color:#e8e6e3;", "body{background:#050b14;color:#e3f6ff;"),
-    ("body{background:#F5F2ED;color:#1a1815}", "body{background:#eaf4fa;color:#071a26}"),
+    ('content="#0a0a0a"', 'content="#0b1317"'),
+    ('content="#F5F2ED"', 'content="#f2f5f1"'),
+    ("body{background:#0a0a0a;color:#e8e6e3;", "body{background:#0b1317;color:#f1f4f0;"),
+    ("body{background:#F5F2ED;color:#1a1815}", "body{background:#f2f5f1;color:#142829}"),
     ("rgba(200,165,92,.12)", "rgba(79,200,255,.22)"),
     ("rgba(160,134,74,.08)", "rgba(11,95,138,.10)"),
     ('stop-color="#C8A55C"', 'stop-color="#2a8cff"'),
     ('stop-color="#F0E6D0"', 'stop-color="#c9f1ff"'),
     ('fill="#e8b040"', 'fill="#7fe3ff"'),
-    ("color:#4a4540;", "color:#3e6a86;"),
+    ("color:#4a4540;", "color:#91a6ab;"),
     ("color:#8c8580}", "color:#3d6680}"),
     ('<div class="brand">Encore</div>', '<div class="brand">Cortana\'s Ghost</div>'),
 ])
@@ -154,7 +154,7 @@ edit(web / "manifest.json", [
     ('"name": "Encore"', '"name": "Cortana\'s Ghost"'),
     ('"short_name": "Encore"', '"short_name": "Cortana"'),
     ('"description": "Encore Smart Speaker Dashboard"', '"description": "Cortana\'s Ghost speaker dashboard"'),
-    ('"background_color": "#0d1117"', '"background_color": "#050b14"'),
-    ('"theme_color": "#0d1117"', '"theme_color": "#050b14"'),
+    ('"background_color": "#0d1117"', '"background_color": "#0b1317"'),
+    ('"theme_color": "#0d1117"', '"theme_color": "#0b1317"'),
 ])
 print("Cortana theme applied")

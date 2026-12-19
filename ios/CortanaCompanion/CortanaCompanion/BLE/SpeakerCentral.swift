@@ -1,5 +1,6 @@
 import CoreBluetooth
 import Foundation
+import UIKit
 
 struct NearbySpeaker: Identifiable {
     enum Connection { case available, connecting, connected }
@@ -22,11 +23,12 @@ final class SpeakerCentral: ObservableObject {
     @Published var result: ProvisionResult?
     @Published var error: String?
 
-    private var driver: BluetoothDriver!
+    private var driver: BluetoothDriver?
     private var scanGeneration = 0
     private var provisionGeneration = 0
 
-    init() {
+    init(live: Bool = true) {
+        guard live else { return }
         driver = BluetoothDriver { [weak self] event in
             Task { @MainActor [weak self] in self?.handle(event) }
         }
@@ -37,21 +39,42 @@ final class SpeakerCentral: ObservableObject {
         provisionGeneration += 1
         scanningWiFi = false
         provisioning = false
+        for index in speakers.indices {
+            speakers[index].connection = speakers[index].id == id ? .connecting : .available
+        }
         selectedID = id
         connection = .connecting
         status = nil
         networks = []
         result = nil
         error = nil
-        driver.connect(id)
+        driver?.connect(id)
+    }
+
+    func disconnect() {
+        driver?.disconnect()
+    }
+
+    func refreshStatus() {
+        guard connection == .connected else { return }
+        driver?.refreshStatus()
     }
 
     func reconnect() {
         if let id = selectedID { connect(id) }
     }
 
+    /// Restart discovery, dropping speakers that are not connected or connecting.
+    func rescan() {
+        guard bluetoothState == .poweredOn else { return }
+        let keep = selectedID.flatMap { id in connection == .available ? nil : id }
+        speakers.removeAll { $0.connection == .available && $0.id != keep }
+        error = nil
+        driver?.rescan()
+    }
+
     func scanWiFi() {
-        guard connection == .connected, !scanningWiFi else { return }
+        guard connection == .connected, !scanningWiFi, !provisioning else { return }
         scanningWiFi = true
         scanGeneration += 1
         let generation = scanGeneration
@@ -68,11 +91,15 @@ final class SpeakerCentral: ObservableObject {
     func provision(ssid: String, password: String, mode: ProvisionMode) {
         guard status?.provisioningAllowed == true, !provisioning, connection == .connected else { return }
         provisioning = true
-        provisionGeneration += 1
-        let generation = provisionGeneration
         result = nil
         error = nil
         send(ProvisionRequest(ssid: ssid, password: password, mode: mode), to: CortanaBLEUUIDs.provision)
+        watchProvisioning()
+    }
+
+    private func watchProvisioning() {
+        provisionGeneration += 1
+        let generation = provisionGeneration
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 60_000_000_000)
             guard let self, self.provisioning, self.provisionGeneration == generation else { return }
@@ -82,7 +109,7 @@ final class SpeakerCentral: ObservableObject {
     }
 
     private func send<T: Encodable>(_ value: T, to characteristic: CBUUID) {
-        do { driver.write(try JSONEncoder().encode(value), to: characteristic) }
+        do { driver?.write(try JSONEncoder().encode(value), to: characteristic) }
         catch {
             scanningWiFi = false
             provisioning = false
@@ -111,7 +138,12 @@ final class SpeakerCentral: ObservableObject {
         case .connection(let id, let state):
             if let index = speakers.firstIndex(where: { $0.id == id }) { speakers[index].connection = state }
             guard selectedID == id else { return }
+            let newlyConnected = state == .connected && connection != .connected
             connection = state
+            if newlyConnected {
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                if !provisioning { scanWiFi() }
+            }
             if state == .available {
                 status = nil
                 networks = []
@@ -123,15 +155,26 @@ final class SpeakerCentral: ObservableObject {
             do {
                 let decoder = JSONDecoder()
                 if uuid == CortanaBLEUUIDs.status {
+                    let wasLocked = status?.provisioningAllowed == false
                     status = try decoder.decode(SpeakerStatus.self, from: data)
+                    if wasLocked && status?.provisioningAllowed == true && connection == .connected {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    }
                 } else if uuid == CortanaBLEUUIDs.scan {
                     let scan = try decoder.decode(ScanResult.self, from: data)
                     networks = scan.networks
                     if !scan.scanning { scanningWiFi = false }
                 } else if uuid == CortanaBLEUUIDs.result {
                     let value = try decoder.decode(ProvisionResult.self, from: data)
+                    if provisioning && value.status == .connected {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        refreshStatus()
+                    }
                     result = value
-                    if value.status == .connecting { provisioning = true }
+                    if value.status == .connecting && !provisioning {
+                        provisioning = true
+                        watchProvisioning()
+                    }
                     if value.status == .connected || value.status == .failed { provisioning = false }
                 }
             } catch { self.error = "The speaker sent an invalid response." }
@@ -155,11 +198,13 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     private let queue = DispatchQueue(label: "CortanaCompanion.bluetooth")
     private let emit: (Event) -> Void
     private var central: CBCentralManager!
+    private var lastSignal: [UUID: Date] = [:]
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var current: CBPeripheral?
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
     private var assemblers: [CBUUID: FrameAssembler] = [:]
     private var pendingSubscriptions = Set<CBUUID>()
+    private var announcedReady = false
     private var readQueue: [CBUUID] = []
     private var reading: CBUUID?
     private enum ReadPhase { case disabling, reading, enabling }
@@ -173,6 +218,30 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         self.emit = emit
         super.init()
         central = CBCentralManager(delegate: self, queue: queue)
+    }
+
+    private func startScanning() {
+        central.scanForPeripherals(
+            withServices: [CortanaBLEUUIDs.service],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+        )
+        // A speaker iOS already holds an LE link to may not advertise, so it
+        // would never appear through didDiscover. Surface it directly.
+        for peripheral in central.retrieveConnectedPeripherals(withServices: [CortanaBLEUUIDs.service]) {
+            peripherals[peripheral.identifier] = peripheral
+            emit(.discovered(peripheral.identifier, peripheral.name ?? "Cortana speaker", 0))
+        }
+    }
+
+    func rescan() {
+        queue.async {
+            guard self.central.state == .poweredOn else { return }
+            self.central.stopScan()
+            self.lastSignal.removeAll()
+            let connectedID = self.current.flatMap { $0.state == .disconnected ? nil : $0.identifier }
+            self.peripherals = self.peripherals.filter { $0.key == connectedID }
+            self.startScanning()
+        }
     }
 
     func connect(_ id: UUID) {
@@ -189,6 +258,27 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
             self.current = peripheral
             peripheral.delegate = self
             self.central.connect(peripheral)
+        }
+    }
+
+    func disconnect() {
+        queue.async {
+            guard let peripheral = self.current else { return }
+            self.clearSession()
+            self.current = nil
+            self.central.cancelPeripheralConnection(peripheral)
+            self.emit(.connection(peripheral.identifier, .available))
+        }
+    }
+
+    // Use the same framed read and notification handoff as the initial snapshot.
+    func refreshStatus() {
+        queue.async {
+            guard self.current?.state == .connected, self.reading == nil,
+                  self.pendingSubscriptions.isEmpty, self.readQueue.isEmpty,
+                  self.characteristics[CortanaBLEUUIDs.status] != nil else { return }
+            self.readQueue = [CortanaBLEUUIDs.status]
+            self.readNext()
         }
     }
 
@@ -212,6 +302,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     }
 
     private func clearSession() {
+        announcedReady = false
         characteristics.removeAll()
         assemblers.removeAll()
         pendingSubscriptions.removeAll()
@@ -233,6 +324,8 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     private func readNext() {
         guard reading == nil, let peripheral = current else { return }
         guard !readQueue.isEmpty else {
+            guard !announcedReady else { return }
+            announcedReady = true
             emit(.connection(peripheral.identifier, .connected))
             return
         }
@@ -253,16 +346,20 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         emit(.state(central.state))
         if central.state == .poweredOn {
-            central.scanForPeripherals(withServices: [CortanaBLEUUIDs.service], options: nil)
+            startScanning()
         } else {
             clearSession()
             current = nil
             peripherals.removeAll()
+            lastSignal.removeAll()
         }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let now = Date()
+        if let last = lastSignal[peripheral.identifier], now.timeIntervalSince(last) < 1 { return }
+        lastSignal[peripheral.identifier] = now
         peripherals[peripheral.identifier] = peripheral
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name ?? "Cortana speaker"

@@ -7,8 +7,8 @@
   "id": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#050b14",
-  "theme_color": "#050b14",
+  "background_color": "#0b1317",
+  "theme_color": "#0b1317",
   "icons": [
     {
       "src": "/branding/pwa-icon-192-dark.png",
