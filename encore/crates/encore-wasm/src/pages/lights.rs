@@ -142,17 +142,17 @@ pub fn render(container: &web_sys::Element) {
     dom::set_style(&grid, "gap", "8px");
 
     for &(name, r, g, b) in PRESETS {
-        let swatch = dom::create_div();
+        let swatch = dom::create_el("button");
         // Screen readers can't see the color, so name each swatch.
-        dom::set_attr(&swatch, "role", "button");
+        dom::set_attr(&swatch, "type", "button");
         dom::set_attr(&swatch, "aria-label", name);
         dom::set_attr(&swatch, "title", name);
         dom::set_style(&swatch, "width", "100%");
         dom::set_style(&swatch, "aspect-ratio", "1");
-        dom::set_style(&swatch, "border-radius", "8px");
+        dom::set_style(&swatch, "border-radius", "50%");
         dom::set_style(&swatch, "cursor", "pointer");
         dom::set_style(&swatch, "background", &crate::graphics::rgb_str(r, g, b));
-        dom::set_style(&swatch, "border", "2px solid transparent");
+        dom::set_style(&swatch, "border", "1px solid var(--border-strong)");
         dom::set_style(&swatch, "transition", "border-color .2s, transform .1s");
         dom::on_click(&swatch, move || {
             crate::ws::send_msg(&ClientMsg::SetLed(LedAnimation::Solid { r, g, b }));
