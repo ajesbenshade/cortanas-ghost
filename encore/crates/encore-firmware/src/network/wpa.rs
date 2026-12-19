@@ -6,7 +6,9 @@
 //! handles it correctly.
 
 use anyhow::{bail, Context, Result};
-use std::process::Command;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -179,6 +181,15 @@ pub fn take_ownership() {
 pub struct WpaClient;
 
 impl WpaClient {
+    /// Use the already-running supplicant without startup retries.
+    pub fn connect_now() -> Result<Self> {
+        let client = Self;
+        if client.status()?.wpa_state.is_empty() {
+            bail!("invalid wpa_supplicant status");
+        }
+        Ok(client)
+    }
+
     /// Create a new client, waiting for wpa_supplicant to become responsive.
     /// At cold boot, the control socket may take time to appear even after
     /// ensure_running() returns — retry for up to 10 seconds.
@@ -206,10 +217,7 @@ impl WpaClient {
                 continue;
             }
 
-            let output = match Command::new("wpa_cli")
-                .args(["-i", WPA_CTRL_IFACE, "-p", WPA_CTRL_DIR, "status"])
-                .output()
-            {
+            let output = match WpaClient.cli(&["status"]) {
                 Ok(o) => o,
                 Err(e) => {
                     last_err = format!("failed to run wpa_cli: {}", e);
@@ -217,7 +225,7 @@ impl WpaClient {
                 }
             };
 
-            if output.status.success() {
+            if output.lines().any(|line| line.starts_with("wpa_state=")) {
                 if attempt > 0 {
                     info!("wpa_cli: connected after {}ms", attempt * 500);
                 } else {
@@ -226,8 +234,7 @@ impl WpaClient {
                 return Ok(Self);
             }
 
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            last_err = stderr.trim().to_string();
+            last_err = "invalid status response".into();
         }
 
         bail!("wpa_cli status failed after 10s: {}", last_err);
@@ -238,21 +245,52 @@ impl WpaClient {
         let mut cmd_args = vec!["-i", WPA_CTRL_IFACE, "-p", WPA_CTRL_DIR];
         cmd_args.extend_from_slice(args);
 
-        let output = Command::new("wpa_cli")
+        let mut child = Command::new("wpa_cli")
             .args(&cmd_args)
-            .output()
-            .with_context(|| format!("wpa_cli {:?} failed to run", args))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        debug!("wpa_cli {:?} -> {} bytes", args, stdout.len());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("wpa_cli failed to run")?;
+        let mut pipe = child.stdout.take().context("missing wpa_cli output")?;
+        let reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = pipe.read_to_end(&mut output);
+            output
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    bail!("wpa_cli command timed out");
+                }
+            }
+        };
+        let bytes = reader.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&bytes).to_string();
+        debug!(
+            "wpa_cli {} -> {} bytes",
+            args.first().unwrap_or(&""),
+            stdout.len()
+        );
+        if !status.success() {
+            bail!("wpa_cli command failed");
+        }
         Ok(stdout)
     }
 
     /// Run a wpa_cli command and check it returns "OK".
     fn cli_ok(&self, args: &[&str]) -> Result<()> {
         let resp = self.cli(args)?;
-        if resp.trim().contains("FAIL") {
-            bail!("wpa_cli {:?} returned: {}", args, resp.trim());
+        if !resp.lines().any(|line| line.trim() == "OK") {
+            bail!("wpa_cli {} returned failure", args.first().unwrap_or(&""));
         }
         Ok(())
     }
@@ -334,14 +372,14 @@ impl WpaClient {
         info!("wpa: added network id={}", net_id);
 
         // SET_NETWORK via wpa_cli uses positional args: set_network <id> <field> <value>
-        self.cli_ok(&["set_network", net_id, "ssid", &format!("\"{}\"", ssid)])
+        self.cli_ok(&["set_network", net_id, "ssid", &hex_value(ssid)])
             .context("set_network ssid failed")?;
 
         if psk.is_empty() {
             self.cli_ok(&["set_network", net_id, "key_mgmt", "NONE"])
                 .context("set_network key_mgmt NONE failed")?;
         } else {
-            self.cli_ok(&["set_network", net_id, "psk", &format!("\"{}\"", psk)])
+            self.cli_ok(&["set_network", net_id, "psk", &psk_value(psk)])
                 .context("set_network psk failed")?;
         }
 
@@ -409,6 +447,139 @@ impl WpaClient {
         }
         Ok(())
     }
+
+    /// Add a temporary network while retaining the old selection for rollback.
+    pub fn begin_temporary_network(&self, ssid: &str, password: &str) -> Result<NetworkSelection> {
+        let list = self.cli(&["list_networks"])?;
+        let previous = parse_network_list(&list);
+        let response = self.cli(&["add_network"])?;
+        let id = response
+            .trim()
+            .parse::<u32>()
+            .context("add_network failed")?
+            .to_string();
+        let selection = NetworkSelection { id, previous };
+        let configure = || -> Result<()> {
+            self.cli_ok(&["set_network", &selection.id, "ssid", &hex_value(ssid)])?;
+            if password.is_empty() {
+                self.cli_ok(&["set_network", &selection.id, "key_mgmt", "NONE"])?;
+            } else {
+                self.cli_ok(&["set_network", &selection.id, "psk", &psk_value(password)])?;
+            }
+            self.cli_ok(&["select_network", &selection.id])
+        };
+        if let Err(e) = configure() {
+            self.restore_selection(&selection);
+            return Err(e);
+        }
+        Ok(selection)
+    }
+
+    pub fn restore_selection(&self, selection: &NetworkSelection) {
+        let _ = self.cli_ok(&["remove_network", &selection.id]);
+        if let Some((id, _, _)) = selection.previous.iter().find(|(_, _, current)| *current) {
+            let _ = self.cli_ok(&["select_network", id]);
+        }
+        for (id, enabled, current) in &selection.previous {
+            if *enabled && !*current {
+                let _ = self.cli_ok(&["enable_network", id]);
+            }
+        }
+        if selection.previous.iter().all(|(_, enabled, _)| !enabled) {
+            let _ = self.cli_ok(&["disconnect"]);
+        }
+    }
+
+    pub fn commit_selection(&self, selection: &NetworkSelection) {
+        for (id, _, _) in &selection.previous {
+            let _ = self.cli_ok(&["remove_network", id]);
+        }
+    }
+
+    /// Listen for explicit supplicant authentication failure events.
+    pub fn monitor_events(&self) -> Option<EventMonitor> {
+        let mut child = Command::new("wpa_cli")
+            .args(["-i", WPA_CTRL_IFACE, "-p", WPA_CTRL_DIR])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if is_wrong_password_event(&line) {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        Some(EventMonitor { child, rx })
+    }
+}
+
+pub struct NetworkSelection {
+    id: String,
+    previous: Vec<(String, bool, bool)>,
+}
+
+pub struct EventMonitor {
+    child: Child,
+    rx: mpsc::Receiver<()>,
+}
+
+impl EventMonitor {
+    pub fn wrong_password(&self) -> bool {
+        self.rx.try_recv().is_ok()
+    }
+}
+
+impl Drop for EventMonitor {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn is_wrong_password_event(line: &str) -> bool {
+    line.contains("WRONG_KEY") || line.contains("pre-shared key may be incorrect")
+}
+
+fn parse_network_list(list: &str) -> Vec<(String, bool, bool)> {
+    list.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            if fields.len() < 4 || fields[0].parse::<u32>().is_err() {
+                return None;
+            }
+            let current = fields[3].contains("[CURRENT]");
+            Some((
+                fields[0].to_string(),
+                !fields[3].contains("[DISABLED]"),
+                current,
+            ))
+        })
+        .collect()
+}
+
+fn hex_value(value: &str) -> String {
+    value
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn psk_value(password: &str) -> String {
+    if password.len() == 64 && password.bytes().all(|c| c.is_ascii_hexdigit()) {
+        password.to_string()
+    } else {
+        format!(
+            "\"{}\"",
+            password.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    }
 }
 
 /// 5 GHz DFS channels (US): UNII-2A (52-64, 5260-5320 MHz) and UNII-2C
@@ -449,6 +620,30 @@ pub fn non_dfs_freqs(results: &[ScanResult], ssid: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_selection_tracks_current_and_disabled_networks() {
+        let list = "network id / ssid / bssid / flags\n0\thome\tany\t[CURRENT]\n1\tguest\tany\t[DISABLED]\n2\tother\tany\t\n";
+        assert_eq!(
+            parse_network_list(list),
+            vec![
+                ("0".into(), true, true),
+                ("1".into(), false, false),
+                ("2".into(), true, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn wpa_values_and_wrong_key_events() {
+        assert_eq!(hex_value("a\"\\é"), "61225cc3a9");
+        assert_eq!(psk_value("abc\"\\def"), "\"abc\\\"\\\\def\"");
+        assert_eq!(psk_value(&"a".repeat(64)), "a".repeat(64));
+        assert!(is_wrong_password_event(
+            "CTRL-EVENT-SSID-TEMP-DISABLED reason=WRONG_KEY"
+        ));
+        assert!(!is_wrong_password_event("CTRL-EVENT-DISCONNECTED reason=3"));
+    }
 
     #[test]
     fn dfs_freq_classification() {
