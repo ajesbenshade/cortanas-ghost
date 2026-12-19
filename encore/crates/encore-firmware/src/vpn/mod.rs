@@ -15,6 +15,8 @@ use encore_common::config::VpnConfig;
 use encore_common::protocol::SubsystemState;
 use std::net::UdpSocket;
 use std::os::unix::io::AsRawFd;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 const TUN_DEVICE: &str = "/dev/net/tun";
@@ -34,6 +36,60 @@ const TUN_NAME: &str = "tun0";
 const TIMER_TICK_MS: u64 = 250;
 const DNS_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const DNS_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+const HANDSHAKE_STATUS_TTL: Duration = Duration::from_secs(180);
+
+struct HandshakeStatus(Mutex<Option<Instant>>);
+
+impl HandshakeStatus {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn set(&self, handshake: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = handshake;
+    }
+
+    fn connected_at(&self, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|last| now.saturating_duration_since(last) < HANDSHAKE_STATUS_TTL)
+    }
+}
+
+static HANDSHAKE_STATUS: HandshakeStatus = HandshakeStatus::new();
+
+/// Whether this VPN has completed an authenticated handshake in the last
+/// 180 seconds and its tunnel attempt is still running.
+///
+/// This is a recent-handshake indicator, not a guarantee of peer reachability.
+pub fn is_connected() -> bool {
+    HANDSHAKE_STATUS.connected_at(Instant::now())
+}
+
+struct ClearHandshakeStatusOnDrop<'a>(&'a HandshakeStatus);
+
+impl Drop for ClearHandshakeStatusOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
+
+// Boringtun only produces these outputs after authenticating the handshake.
+// In particular, a cookie challenge is not a handshake response.
+fn completed_handshake(datagram: &[u8], result: &boringtun::noise::TunnResult<'_>) -> bool {
+    use boringtun::noise::{Packet, Tunn, TunnResult};
+
+    let response_type = match result {
+        TunnResult::WriteToNetwork(data) => data.get(..4),
+        _ => None,
+    };
+    match Tunn::parse_incoming_packet(datagram) {
+        Ok(Packet::HandshakeInit(_)) => response_type == Some(&[2, 0, 0, 0]),
+        Ok(Packet::HandshakeResponse(_)) => response_type == Some(&[4, 0, 0, 0]),
+        _ => false,
+    }
+}
 
 // Linux TUN ioctls and flags
 const TUNSETIFF: libc::c_ulong = 0x400454ca;
@@ -46,6 +102,9 @@ pub struct VpnSubsystem {
 
 impl VpnSubsystem {
     async fn run_once(&mut self, ctx: &mut SubsystemContext) -> Result<()> {
+        HANDSHAKE_STATUS.set(None);
+        let _status_guard = ClearHandshakeStatusOnDrop(&HANDSHAKE_STATUS);
+
         // ── Validate config ──
         let private_key_b64 = self
             .config
@@ -135,6 +194,8 @@ impl VpnSubsystem {
             )
             .await;
 
+        HANDSHAKE_STATUS.set(None);
+
         // ── Cleanup: always remove TUN interface ──
         cleanup_tun();
         info!("VPN: stopped");
@@ -144,6 +205,77 @@ impl VpnSubsystem {
 
     pub fn new(config: VpnConfig) -> Self {
         Self { config }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boringtun::noise::{Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+
+    fn network(result: TunnResult<'_>) -> Vec<u8> {
+        match result {
+            TunnResult::WriteToNetwork(data) => data.to_vec(),
+            other => panic!("expected network packet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_expires_and_clears_on_stop() {
+        let status = HandshakeStatus::new();
+        let now = Instant::now();
+        assert!(!status.connected_at(now));
+        {
+            let _guard = ClearHandshakeStatusOnDrop(&status);
+            status.set(Some(now));
+            assert!(status.connected_at(now));
+            assert!(status.connected_at(now + HANDSHAKE_STATUS_TTL - Duration::from_nanos(1)));
+            assert!(!status.connected_at(now + HANDSHAKE_STATUS_TTL));
+            status.set(Some(now + HANDSHAKE_STATUS_TTL));
+            assert!(status.connected_at(now + HANDSHAKE_STATUS_TTL));
+        }
+        assert!(!status.connected_at(now + HANDSHAKE_STATUS_TTL));
+    }
+
+    #[test]
+    fn only_authenticated_handshakes_update_status() {
+        let a_secret = StaticSecret::from([1u8; 32]);
+        let b_secret = StaticSecret::from([2u8; 32]);
+        let mut a = Tunn::new(
+            a_secret.clone(),
+            PublicKey::from(&b_secret),
+            None,
+            None,
+            1,
+            None,
+        );
+        let mut b = Tunn::new(b_secret, PublicKey::from(&a_secret), None, None, 2, None);
+        let mut buf = [0u8; 2048];
+
+        let init = network(a.format_handshake_initiation(&mut buf, false));
+        let mut invalid = init.clone();
+        invalid[40] ^= 1;
+        let result = b.decapsulate(None, &invalid, &mut buf);
+        assert!(!completed_handshake(&invalid, &result));
+
+        let cookie = [3u8, 0, 0, 0];
+        let mut cookie = cookie;
+        assert!(!completed_handshake(
+            &init,
+            &TunnResult::WriteToNetwork(&mut cookie)
+        ));
+
+        let result = b.decapsulate(None, &init, &mut buf);
+        assert!(completed_handshake(&init, &result));
+        let response = network(result);
+
+        let result = a.decapsulate(None, &response, &mut buf);
+        assert!(completed_handshake(&response, &result));
+        let keepalive = network(result);
+
+        let result = b.decapsulate(None, &keepalive, &mut buf);
+        assert!(!completed_handshake(&keepalive, &result));
     }
 }
 
@@ -393,7 +525,6 @@ impl Subsystem for VpnSubsystem {
             }
         }
     }
-
 }
 
 impl VpnSubsystem {
@@ -521,6 +652,9 @@ impl VpnSubsystem {
                         Ok(n) => {
                             ctx.health.inc_msg();
                             let mut result = tunn.decapsulate(None, &udp_buf[..n], &mut dst_buf);
+                            if completed_handshake(&udp_buf[..n], &result) {
+                                HANDSHAKE_STATUS.set(Some(Instant::now()));
+                            }
                             loop {
                                 match result {
                                     boringtun::noise::TunnResult::WriteToTunnelV4(data, _)

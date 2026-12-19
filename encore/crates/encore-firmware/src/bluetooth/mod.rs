@@ -11,6 +11,9 @@
 mod aptx;
 mod avdtp;
 mod avrcp;
+mod ble_scan;
+mod ble_service;
+mod ble_transport;
 mod l2cap;
 mod mgmt;
 #[cfg(target_os = "linux")]
@@ -163,6 +166,7 @@ pub struct BluetoothSubsystem {
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
+    ble_config: Option<(mpsc::Sender<crate::network::NetworkCmd>, crate::network::NetworkStateCache, Arc<crate::ble_gate::BleGate>)>,
 }
 
 impl BluetoothSubsystem {
@@ -194,7 +198,17 @@ impl BluetoothSubsystem {
             suspend_rx: None,
             group_cmd_tx: None,
             latency_target_ms: transport::resolve_latency_target_ms(0),
+            ble_config: None,
         }
+    }
+
+    pub fn enable_ble_provisioning(
+        &mut self,
+        network_tx: mpsc::Sender<crate::network::NetworkCmd>,
+        network_state: crate::network::NetworkStateCache,
+        gate: Arc<crate::ble_gate::BleGate>,
+    ) {
+        self.ble_config = Some((network_tx, network_state, gate));
     }
 
     /// Set the A2DP latency-servo target from config (0 = default).
@@ -473,6 +487,16 @@ impl Subsystem for BluetoothSubsystem {
 
             (avdtp_tx, rx)
         };
+
+        let ble_service = self.ble_config.as_ref().and_then(|(tx, state, gate)| {
+            match ble_service::start(self.device_name.clone(), tx.clone(), state.clone(), gate.clone()) {
+                Ok(service) => Some(service),
+                Err(error) => {
+                    warn!("Bluetooth: BLE provisioning could not start: {error}");
+                    None
+                }
+            }
+        });
 
         // ── Phase 4: Event loop ──
         #[cfg(target_os = "linux")]
@@ -777,6 +801,9 @@ impl Subsystem for BluetoothSubsystem {
             // Clean shutdown — the detached AVDTP thread and its reader exit
             // with the process; just silence the slot here.
             self.slot.set_active(false);
+            if let Some(service) = ble_service {
+                let _ = tokio::task::spawn_blocking(move || service.stop()).await;
+            }
         }
 
         // Non-Linux: nothing to do (module is cfg-gated but this compiles)
@@ -794,7 +821,7 @@ impl BluetoothSubsystem {
     /// Process a management event.
     async fn handle_mgmt_event(&mut self, mgmt: &mut mgmt::MgmtSocket, event: mgmt::MgmtEvent) {
         match event {
-            mgmt::MgmtEvent::DeviceConnected { addr, name, .. } => {
+            mgmt::MgmtEvent::DeviceConnected { addr, name, addr_type: 0 } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
                 // Prefer the EIR name; if the source didn't send one, fall back to
                 // a name we learned on a past connection, then to "Unknown".
@@ -825,7 +852,7 @@ impl BluetoothSubsystem {
                 });
                 self.broadcast_bt_status();
             }
-            mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
+            mgmt::MgmtEvent::DeviceDisconnected { addr, addr_type: 0 } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
                 if let BtState::Connected { .. } = &self.state {
                     info!("Bluetooth: DISCONNECTED: {}", addr_str);
@@ -841,6 +868,8 @@ impl BluetoothSubsystem {
                     self.broadcast_bt_status();
                 }
             }
+            mgmt::MgmtEvent::DeviceConnected { .. }
+            | mgmt::MgmtEvent::DeviceDisconnected { .. } => {}
             mgmt::MgmtEvent::NewLinkKey { .. } => {
                 mgmt.handle_new_link_key(&event);
                 self.refresh_paired(mgmt);
