@@ -14,5 +14,6 @@
 # export ENCORE_DEVICE_IP=192.168.1.42
 # export ENCORE_DEVICE_IP=encore.local
 
-# Override the root SSH password if you changed it from the default.
-# export ENCORE_SSH_PASS=your_password
+# Path to the private key matching a public key installed at firmware build time.
+# With no key configured, ssh uses your normal SSH agent and configuration.
+# export ENCORE_SSH_KEY="$HOME/.ssh/encore_ed25519"

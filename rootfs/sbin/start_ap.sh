@@ -13,8 +13,8 @@ if [ $TRIES -ge 60 ]; then echo "$(date) TIMEOUT waiting for p2p0" >> $LOG; exit
 # and band coordination itself.
 #
 # IMPORTANT: Check the PROCESS, not the binary file. After Encore
-# crashes, the supervisor calls this script to restore AP for SSH
-# recovery — the binary still exists on disk but the process is dead.
+# crashes, the supervisor calls this script to restore a configured AP
+# for recovery — the binary still exists on disk but the process is dead.
 # In that case we MUST do full AP management below.
 if pgrep -x encore >/dev/null 2>&1; then
     echo "$(date) Encore process running — minimal p2p0 setup only" >> $LOG
@@ -65,13 +65,26 @@ else
     echo "$(date) No saved network, starting AP immediately" >> $LOG
 fi
 
-# Hardcoded AP credentials — this script is the recovery path and must never fail.
-# Custom AP SSID/password from config.toml is applied by Encore when it starts.
-MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null || cat /sys/class/net/p2p0/address 2>/dev/null || echo "")
-SUFFIX=$(echo "$MAC" | sed 's/://g' | tail -c 5 | tr 'a-f' 'A-F')
-[ ${#SUFFIX} -eq 4 ] && AP_SSID="Invoke-${SUFFIX}" || AP_SSID="Invoke"
-AP_PASS="ridiculous"
+# Recovery reuses the last explicitly configured WPA2 credentials. If Encore
+# never started a protected AP, fail closed and keep USB dashboard recovery
+# available instead of falling back to a shared or open network.
+RECOVERY_CONF=/data/wifi/hostapd_ap.conf
+if [ ! -r "$RECOVERY_CONF" ]; then
+    echo "$(date) No configured AP credentials; refusing unprotected recovery AP" >> $LOG
+    exit 1
+fi
+if ! grep -q '^# encore-protected-ap-v1$' "$RECOVERY_CONF"; then
+    echo "$(date) Unversioned legacy AP config; refusing recovery AP" >> $LOG
+    exit 1
+fi
+AP_SSID=$(sed -n 's/^ssid=//p' "$RECOVERY_CONF" | head -n 1)
+AP_PASS=$(sed -n 's/^wpa_passphrase=//p' "$RECOVERY_CONF" | head -n 1)
+if [ -z "$AP_SSID" ] || [ ${#AP_PASS} -lt 8 ] || [ ${#AP_PASS} -gt 63 ]; then
+    echo "$(date) Invalid configured AP credentials; refusing recovery AP" >> $LOG
+    exit 1
+fi
 mkdir -p /data/wifi
+chmod 600 "$RECOVERY_CONF" 2>/dev/null
 # Detect STA band so AP starts on the same frequency range.
 # Single-radio chip can't do AP on 2.4GHz while STA is on 5GHz.
 HW_MODE="g"
@@ -92,6 +105,7 @@ else
     echo "$(date) No STA connected, AP using default hw_mode=g ch6" >> $LOG
 fi
 cat > /data/wifi/hostapd_ap.conf << HOSTEOF
+# encore-protected-ap-v1
 interface=p2p0
 driver=nl80211
 ssid=$AP_SSID

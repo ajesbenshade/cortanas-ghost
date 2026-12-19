@@ -292,6 +292,14 @@ fn render_name(container: &web_sys::Element) {
     dom::set_style(&btn, "font-size", "16px");
     dom::set_style(&btn, "padding", "12px 24px");
     dom::on_click(&btn, || {
+        let device_name = get_input_value("setup-device-name");
+        crate::state::with_mut(|s| {
+            s.setup_device_name = if device_name.is_empty() {
+                "Cortana".into()
+            } else {
+                device_name
+            };
+        });
         crate::state::with_mut(|s| s.setup_step = 3);
         if let Some(content) = dom::get_el("content") {
             dom::clear(&content);
@@ -444,6 +452,34 @@ fn render_success(container: &web_sys::Element) {
     });
     dom::append(&card, &info);
 
+    let ap_password_label = dom::el(
+        "div",
+        "text-sm",
+        Some("Device-specific AP password (8-63 characters)"),
+    );
+    dom::set_style(&ap_password_label, "margin-bottom", "6px");
+    dom::append(&card, &ap_password_label);
+
+    let ap_password = dom::create_el("input");
+    ap_password.set_id("setup-ap-password");
+    dom::set_attr(&ap_password, "type", "password");
+    dom::set_attr(
+        &ap_password,
+        "placeholder",
+        "Required for WiFi recovery access",
+    );
+    dom::set_attr(&ap_password, "autocomplete", "new-password");
+    dom::set_class(&ap_password, "input");
+    dom::set_style(&ap_password, "width", "100%");
+    dom::set_style(&ap_password, "margin-bottom", "8px");
+    dom::append(&card, &ap_password);
+
+    let error = dom::el("div", "text-sm", None);
+    error.set_id("setup-ap-error");
+    dom::set_style(&error, "color", "var(--red)");
+    dom::set_style(&error, "margin-bottom", "16px");
+    dom::append(&card, &error);
+
     // AP keep alive toggle
     let toggle_row = dom::create_div();
     dom::set_class(&toggle_row, "flex justify-between items-center");
@@ -486,13 +522,15 @@ fn setup_info_row(parent: &web_sys::Element, label: &str, value: &str) {
 }
 
 fn finish_setup() {
-    let device_name = get_input_value("setup-device-name");
-    let device_name = if device_name.is_empty() {
-        "Cortana".to_string()
-    } else {
-        device_name
-    };
+    let device_name = crate::state::with(|s| s.setup_device_name.clone());
     let ap_keep_alive = get_checkbox("setup-ap-keep-alive");
+    let ap_password = get_input_value("setup-ap-password");
+    if !encore_common::config::ap_password_is_valid(&ap_password) {
+        if let Some(error) = dom::get_el("setup-ap-error") {
+            dom::set_text(&error, "Enter an AP password of 8-63 ASCII characters.");
+        }
+        return;
+    }
 
     // POST /api/setup/complete
     wasm_bindgen_futures::spawn_local(async move {
@@ -503,6 +541,7 @@ fn finish_setup() {
         let body = serde_json::json!({
             "device_name": device_name,
             "ap_keep_alive": ap_keep_alive,
+            "ap_password": ap_password,
         });
 
         let opts = web_sys::RequestInit::new();
@@ -514,7 +553,21 @@ fn finish_setup() {
         opts.set_headers(&headers);
 
         let request = web_sys::Request::new_with_str_and_init(&url, &opts).unwrap();
-        let _ = JsFuture::from(window.fetch_with_request(&request)).await;
+        let response = match JsFuture::from(window.fetch_with_request(&request)).await {
+            Ok(value) => value.unchecked_into::<web_sys::Response>(),
+            Err(_) => {
+                if let Some(error) = dom::get_el("setup-ap-error") {
+                    dom::set_text(&error, "Setup request failed. Please retry.");
+                }
+                return;
+            }
+        };
+        if !response.ok() {
+            if let Some(error) = dom::get_el("setup-ap-error") {
+                dom::set_text(&error, "The device rejected setup. Check the AP password.");
+            }
+            return;
+        }
 
         // Mark setup complete and navigate to dashboard
         crate::state::with_mut(|s| {

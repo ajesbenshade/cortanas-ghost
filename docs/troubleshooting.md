@@ -170,10 +170,11 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 ### Can't SSH into device
 
-- Default credentials: `root` / `ridiculous`
+- Root password login is disabled. SSH requires a public key installed at firmware-build time.
 - Use legacy SSH options (the device has an old dropbear):
   ```bash
-  ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@encore.local
+  ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa \
+    -o PreferredAuthentications=publickey root@encore.local
   ```
 - If IP changed (DHCP), check your router's client list or connect via the AP
 - **If WiFi and the AP are both unavailable**, reach the device over USB instead. Plug
@@ -228,12 +229,13 @@ One limit remains. A speaker that never gets onto a network cannot learn the dat
 ## Factory Reset
 
 The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.). To fully
-reset the device and trigger the first-boot setup wizard, you need to clear it manually via SSH.
+reset the device and trigger the first-boot setup, you need to clear it with key-only SSH.
 
 ### Reset Encore Config Only
 
 Removes Encore configuration, crash state, and logs. WiFi may still auto-connect from
-previously saved wpa_supplicant networks.
+previously saved wpa_supplicant networks. The USB dashboard is an alternative if the
+image has no administrator SSH key.
 
 ```bash
 ssh root@encore.local
@@ -263,9 +265,8 @@ wpa_cli -i wlan0 save_config
 reboot
 ```
 
-After reboot, connect to the `Invoke-XXXX` WiFi network (password: `ridiculous`). The captive
-portal should open automatically with the setup wizard. If it doesn't, navigate to
-`http://192.168.43.1` in your browser.
+After reboot, connect the USB cable and open `http://10.55.55.1/`. Set a new
+device-specific AP password before relying on WiFi provisioning.
 
 ### Re-enable Encore After Safe Mode
 

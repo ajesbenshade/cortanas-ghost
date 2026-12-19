@@ -36,10 +36,10 @@ pub fn render(container: &web_sys::Element) {
     dom::append(&ssh_card, &ssh_title);
 
     stat_row(&ssh_card, "User", "root");
-    stat_row(&ssh_card, "Password", "ridiculous");
+    stat_row(&ssh_card, "Authentication", "SSH public key only");
     stat_row(&ssh_card, "Port", "22 (Dropbear)");
 
-    let note = dom::el("div", "text-sm text-muted mt-8", Some("Dropbear is an older SSH server: add -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa. Same password on every device, so change it with passwd if your network isn't trusted."));
+    let note = dom::el("div", "text-sm text-muted mt-8", Some("Password login is disabled. SSH is available only when an administrator public key was installed while building this device's firmware. Dropbear requires legacy RSA host-key support on the client."));
     dom::append(&ssh_card, &note);
 
     dom::append(container, &ssh_card);

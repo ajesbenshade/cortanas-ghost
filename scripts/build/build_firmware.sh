@@ -19,6 +19,7 @@ set -euo pipefail
 #
 # Options:
 #   --work DIR          Working directory (default: ~/hkinvoke-build)
+#   --ssh-key FILE      Public key to install for key-only root SSH access
 # =================================================================
 
 # ── Auto-detect repo root ──
@@ -28,6 +29,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # ── Configurable paths (override via env or CLI) ──
 WORK="${WORK:-${HOME:-/root}/hkinvoke-build}"
 STOCK_IMG="${STOCK_IMG:-$REPO_ROOT/firmware/83_IMAGE_stock}"
+SSH_KEY_FILE="${ENCORE_ROOT_SSH_PUBLIC_KEY_FILE:-}"
 
 # ── Parse CLI args ──
 while [ $# -gt 0 ]; do
@@ -35,6 +37,9 @@ while [ $# -gt 0 ]; do
         --work)
             [ -z "${2:-}" ] && echo "ERROR: --work requires a value" >&2 && exit 1
             WORK="$2"; shift 2 ;;
+        --ssh-key)
+            [ -z "${2:-}" ] && echo "ERROR: --ssh-key requires a value" >&2 && exit 1
+            SSH_KEY_FILE="$2"; shift 2 ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -207,15 +212,10 @@ apply_overlay() {
 }
 
 # =================================================================
-set_root_password() {
+secure_root_ssh() {
     echo ''
-    echo '=== Setting root password ==='
-    if grep -q '^root:\*:' "$HYBRID/etc/shadow" 2>/dev/null; then
-        sed -i 's|^root:\*:|root:$6$E0tZksKNC.U7Fond$b46C4HIgD3NTVgGJT4pSBeWkk8twlsyWf538.sYTNcZeK8lzWIJpI2nGZc/HA2gZdaJsw0HRp0Mv0El5.a4nn.:|' "$HYBRID/etc/shadow"
-        echo '  Root password set (ridiculous)'
-    else
-        echo '  Password already set'
-    fi
+    echo '=== Securing root SSH ==='
+    bash "$REPO_ROOT/scripts/build/secure_rootfs_ssh.sh" "$HYBRID" "$SSH_KEY_FILE"
 }
 
 # =================================================================
@@ -285,7 +285,7 @@ extract_stock_rootfs
 remove_bloat
 remove_harman_binaries
 apply_overlay
-set_root_password
+secure_root_ssh
 fix_ownership
 build_squashfs
 package_image
@@ -306,7 +306,11 @@ echo "  Flash:   tftp2nand -d $IMGSIZE 0x7000000"
 echo ''
 echo "Web UI:    build/firmware/rootfs.squashfs ($SQFSSIZE bytes)"
 echo "  Upload via web dashboard Update tab, or:"
-echo "  scp build/firmware/rootfs.squashfs root@encore.local:/run/"
-echo "  ssh root@encore.local flash_image rootfs /run/rootfs.squashfs"
+if [ -n "$SSH_KEY_FILE" ]; then
+    echo "  scp -i $SSH_KEY_FILE build/firmware/rootfs.squashfs root@encore.local:/run/"
+    echo "  ssh -i $SSH_KEY_FILE root@encore.local flash_image rootfs /run/rootfs.squashfs"
+else
+    echo "  Key-only SSH was not enabled; use the web dashboard Update tab."
+fi
 echo ''
 echo 'ALL CHECKS PASSED'

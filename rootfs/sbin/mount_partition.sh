@@ -9,7 +9,7 @@
 #   2. Clean stale OTA if rootfs binary is newer (rootfs flash = new intended version)
 #   3. Run primary binary (/lsync/encore/encore or /usr/bin/encore)
 #   4. If primary crashes fast (< 5 min): quarantine it, try fallback (/usr/bin/encore)
-#   5. If fallback also crashes fast: safe mode (SSH recovery)
+#   5. If fallback also crashes fast: safe mode (USB/key-only recovery)
 #
 # The rootfs-baked /usr/bin/encore is the ultimate safety net — it can only
 # be changed by a full firmware flash, so it's always the last known-good.
@@ -122,6 +122,6 @@ if [ -n "$PRIMARY" ]; then
     /sbin/encore_supervisor.sh "$PRIMARY" "$FALLBACK" >>/tmp/supervisor.log 2>&1 &
     echo "mount_partition: supervisor started (PID $!)"
 else
-    echo "mount_partition: no Encore binary — device alive for SSH recovery"
-    echo "mount_partition: upload binary to /lsync/encore/encore and reboot"
+    echo "mount_partition: no Encore binary — device alive for recovery"
+    echo "mount_partition: use the USB dashboard or configured SSH key to install Encore"
 fi
