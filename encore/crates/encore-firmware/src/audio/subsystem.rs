@@ -209,6 +209,7 @@ pub enum AudioCmd {
     },
     SetEqPreset(encore_common::protocol::EqPreset),
     SetEqEnabled(bool),
+    Profile(encore_common::protocol::ListeningProfile),
     // DRC
     SetDrc {
         band: encore_common::protocol::DrcBand,
@@ -637,6 +638,8 @@ impl Subsystem for AudioSubsystem {
         info!("Audio: hardware initialized, unmuted (DSP volume=100)");
 
         // Open PCM after DSP is fully booted (matches stock boot order).
+        let mut profile: Option<encore_common::protocol::ListeningProfile> = None;
+        let mut listening_level = 50;
         let pcm = AlsaPcm::open(&PcmConfig::default()).context("PCM open failed")?;
 
         // Broadcast initial state to any connected dashboard clients
@@ -836,6 +839,12 @@ impl Subsystem for AudioSubsystem {
                     match cmd {
                         Some(AudioCmd::SetVolume(level)) => {
                             let level = level.clamp(0, 100);
+                            listening_level = level;
+                            if let Some(p) = profile {
+                                self.eq_state.bands[..4].copy_from_slice(&p.curve(level).bands[..4]);
+                                self.shared_eq.update_from_state(&self.eq_state);
+                                self.broadcast_eq();
+                            }
                             // Volume control uses DAC hardware registers (0x3D/0x3E),
                             // NOT the DSP SPI volume command. This matches the stock
                             // Python driver which adjusts DAC registers 0x00-0xA0.
@@ -859,7 +868,14 @@ impl Subsystem for AudioSubsystem {
                             info!("Audio: unmuting");
                             io.unmute().ok();
                         }
+                        Some(AudioCmd::Profile(p)) => {
+                            profile = Some(p);
+                            self.eq_state = p.curve(listening_level);
+                            self.shared_eq.update_from_state(&self.eq_state);
+                            self.broadcast_eq();
+                        }
                         Some(AudioCmd::SetEqBand { band, config }) => {
+                            if band < 4 { profile = None; }
                             if (band as usize) < 10 {
                                 self.eq_state.bands[band as usize] = config;
                                 self.eq_state.preset = None;
@@ -869,6 +885,7 @@ impl Subsystem for AudioSubsystem {
                             ctx.health.inc_msg();
                         }
                         Some(AudioCmd::SetEqPreset(preset)) => {
+                            profile = None;
                             self.eq_state = eq_preset_to_state(preset);
                             self.shared_eq.update_from_state(&self.eq_state);
                             self.broadcast_eq();

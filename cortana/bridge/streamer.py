@@ -55,12 +55,24 @@ class Streamer:
         s = socket.create_connection((host, PORT), timeout=3)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.settimeout(5)
+        self.host = host
         self.sock = s
         print(f"Music: streaming to {host}:{PORT}")
 
     def send(self, pcm: bytes) -> None:
         if self.sock is None:
             self._connect()
+        elif time.monotonic() - self.sent_at > .5:
+            self.sent_at = time.monotonic()
+            target = self.host_fn()
+            if target and target != self.host:
+                previous = self.sock
+                try:
+                    self._connect()
+                except OSError:
+                    self.sock = previous
+                else:
+                    previous.close()
         try:
             self.sock.sendall(pcm)
         except OSError:

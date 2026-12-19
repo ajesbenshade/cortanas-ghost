@@ -1090,6 +1090,13 @@ async fn main() -> anyhow::Result<()> {
                             let _ =
                                 audio_tx.try_send(audio::subsystem::AudioCmd::SetEqPreset(preset));
                         }
+                        ClientMsg::SetListeningProfile(profile) => {
+                            use encore_common::protocol::{ListeningProfile, DrcPreset};
+                            use audio::subsystem::AudioCmd;
+                            let _ = audio_tx.send(AudioCmd::Profile(profile)).await;
+                            let compression = if profile == ListeningProfile::Night { DrcPreset::LateNight } else { DrcPreset::Gentle };
+                            let _ = audio_tx.send(AudioCmd::SetDrcPreset(compression)).await;
+                        }
                         ClientMsg::SetEqEnabled(enabled) => {
                             let _ = audio_tx
                                 .try_send(audio::subsystem::AudioCmd::SetEqEnabled(enabled));

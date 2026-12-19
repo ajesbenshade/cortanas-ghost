@@ -33,6 +33,28 @@ fn gain_label(cb: i16) -> String {
 }
 
 pub fn render(container: &web_sys::Element) {
+    use encore_common::protocol::ListeningProfile::*;
+    dom::append(container, &section_header("Listening profile"));
+    let row = dom::el("div", "card", None);
+    dom::set_style(&row,"display","flex");
+    dom::set_style(&row,"flex-wrap","wrap");
+    dom::set_style(&row,"gap","8px");
+    for mode in [Music, Podcast, Cinema, Night] {
+        let button = dom::el("button","btn",Some(&format!("{mode:?}")));
+        let group = row.clone();
+        dom::on_click(&button, move || {
+            crate::ws::send_msg(&ClientMsg::SetListeningProfile(mode));
+            let buttons = group.children();
+            for i in 0..buttons.length() {
+                if let Some(el) = buttons.item(i) {
+                    let active = el.text_content().unwrap_or_default() == format!("{mode:?}");
+                    dom::set_class(&el, if active { "btn btn-primary" } else { "btn" });
+                }
+            }
+        });
+        dom::append(&row,&button);
+    }
+    dom::append(container,&row);
     // ── Master + Sources ──
     dom::append(container, &section_header("Master and sources"));
     let vol_row = dom::create_div();
