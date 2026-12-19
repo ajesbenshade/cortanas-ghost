@@ -233,6 +233,12 @@ fn capture_thread(
             }
         }
         let frames_read = xferi.result.max(0) as usize;
+        // While tuning, keep the measurement out of every consumer, including
+        // the live mic monitor, wake detector and voice uplink.
+        if super::room::active() {
+            super::room::capture(&read_buf[..(frames_read * 2).min(read_buf.len())]);
+            continue;
+        }
         if frames_read == 0 {
             continue;
         }

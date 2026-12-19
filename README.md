@@ -392,3 +392,13 @@ The stock firmware itself (the kernel image, the bootloader, and the vendor's us
 in this repository. A few pieces from other projects are, each under its own license: the
 Bluetooth codecs, the dashboard font, the USB gadget kernel modules, and some Marvell WLAN
 configuration files. [LEGAL.md](LEGAL.md) lists them and says where their source is.
+
+### Tune a speaker to its room
+
+On a paired speaker open **Sound → Room tuning** on the web or **Speaker controls → Room tuning** on iPhone. Pause audio, leave the playback group, unmute the microphones and set volume to 20–40%. Leave the speaker in its normal position. Start the tones and stay quiet for about 16 seconds. Stop or mute to cancel. Repeat after moving it.
+
+The speaker measures ambient noise, then plays nine faded tones from 80 to 500 Hz and repeats them in reverse. It checks both processed microphone channels for stable peaks above their neighbors. It can cut individual peaks between 100 and 400 Hz by up to 4 dB. It never boosts a dip. A flat result is valid. Loudness, echo cancellation and microphone processing may prevent a reliable reading. Interrupted, inconsistent or weak readings leave the old curve in place.
+
+Audio stays in temporary memory during the test. Only the current and previous curves are saved in /lsync/encore/room.json. Undo swaps those curves. Reset removes the correction. Each speaker applies its own correction after the group audio is shared. Tune each one separately before rejoining the group.
+
+This measures sound at the cabinet. It cannot determine how the room sounds at the sofa, correct reverberation or substitute for a calibrated measuring microphone. Acoustic performance still needs validation on physical Invoke hardware.

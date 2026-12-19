@@ -343,6 +343,7 @@ async fn main() -> anyhow::Result<()> {
         let playback_flag = audio.playback_active_flag();
         let mic_test_active = audio.mic_test_flag();
         let thermal_flag = audio.thermal_flag();
+        let room = audio::room::Controller::new(audio.add_source().slot, thermal_flag.clone(), ws_tx.clone());
 
         mgr.start(Box::new(audio));
 
@@ -1090,6 +1091,7 @@ async fn main() -> anyhow::Result<()> {
                             let _ =
                                 audio_tx.try_send(audio::subsystem::AudioCmd::SetEqPreset(preset));
                         }
+                        ClientMsg::RoomCalibration(action) => room.command(&action),
                         ClientMsg::SetListeningProfile(profile) => {
                             use encore_common::protocol::{ListeningProfile, DrcPreset};
                             use audio::subsystem::AudioCmd;

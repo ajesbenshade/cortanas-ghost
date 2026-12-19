@@ -14,3 +14,5 @@ pub mod pcm;
 pub mod resample;
 #[cfg(target_os = "linux")]
 pub mod subsystem;
+#[cfg(target_os = "linux")]
+pub mod room;

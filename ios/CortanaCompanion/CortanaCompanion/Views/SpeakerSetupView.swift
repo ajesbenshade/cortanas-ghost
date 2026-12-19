@@ -72,6 +72,9 @@ struct SpeakerSetupView: View {
                     VStack { pills(status) }
                 }
                 if let url = status.dashboardURL {
+                    NavigationLink { SpeakerControls(url: url) } label: {
+                        Label("Controls and room tuning", systemImage: "waveform").frame(minHeight: 44)
+                    }
                     Button { dashboard = Dashboard(url: url) } label: {
                         Label("Open Dashboard", systemImage: "slider.horizontal.3").frame(maxWidth: .infinity)
                     }.primaryAction()

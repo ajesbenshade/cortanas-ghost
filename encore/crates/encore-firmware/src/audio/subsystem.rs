@@ -839,6 +839,7 @@ impl Subsystem for AudioSubsystem {
                     match cmd {
                         Some(AudioCmd::SetVolume(level)) => {
                             let level = level.clamp(0, 100);
+                            super::room::volume(level);
                             listening_level = level;
                             if let Some(p) = profile {
                                 self.eq_state.bands[..4].copy_from_slice(&p.curve(level).bands[..4]);
@@ -942,6 +943,7 @@ impl Subsystem for AudioSubsystem {
                         }
                         Some(AudioCmd::SetMicMute(muted)) => {
                             self.mic_muted = muted;
+                            super::room::mute(muted);
                             if let Err(e) = dsp.set_mic_mute(muted) {
                                 warn!("Audio: DSP mic mute failed: {}", e);
                             }
@@ -1402,6 +1404,7 @@ fn mixer_thread(
     // Software parametric EQ (reloaded from shared state on generation change).
     let mut eq = encore_common::dsp::StereoEq::new(48000.0);
     let mut eq_generation = 0u64;
+    let mut room = super::room::Output::new();
 
     // VU meter state: accumulate then send a levels update every LEVELS_INTERVAL
     // periods. The period is 256 frames, so 48000 / 256 ≈ 187 periods/sec and 47
@@ -1509,6 +1512,8 @@ fn mixer_thread(
             }
         }
 
+        let testing = room.render(&mut mix_buf, any_active, leading);
+        let any_active = any_active || testing;
         if any_active {
             bridge.silence_count.store(0, Ordering::Release);
 
@@ -1551,7 +1556,7 @@ fn mixer_thread(
             // Apply software EQ + DRC (in-place). Skipped on a follower: the leader
             // already applied them and broadcast the result, so reprocessing would
             // double the curve/compression and shift this speaker out of sync.
-            if !follower_playthrough {
+            if !follower_playthrough && !testing {
                 eq.process_interleaved(&mut mix_buf);
                 drc.process(&mut mix_buf);
             }
@@ -1559,11 +1564,13 @@ fn mixer_thread(
             // Leader broadcast tap: push the FULLY-PROCESSED mix so every follower
             // inherits the leader's exact EQ/DRC and plays it straight through.
             if let (Some(ref tap), Some(ref active)) = (&network_tap, &tap_active) {
-                if active.load(Ordering::Relaxed) {
+                if !testing && active.load(Ordering::Relaxed) {
                     tap.push(&mix_buf);
                 }
             }
 
+            // Room correction is local, even on the leader of a stereo pair.
+            if !testing { room.apply(&mut mix_buf); }
             // Compute per-channel levels (stereo interleaved: L R L R ...)
             let frames = samples_per_period / 2;
             for i in 0..frames {

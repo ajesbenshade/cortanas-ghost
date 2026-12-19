@@ -8,6 +8,16 @@ final class CompanionTests: XCTestCase {
                       provisioningAllowed: false, gateReason: .locked)
     }
 
+    @MainActor
+    func testRoomTuningUpdates() throws {
+        let speaker = LiveSpeaker(try XCTUnwrap(URL(string: "https://192.168.1.5")))
+        let packet = #"{"type":"RoomStatus","data":"Tone 4 of 18 · 160 Hz","gains":[0,0,0,-32,0,0,0,0,0]}"#
+        speaker.receive(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(packet.utf8)) as? [String: Any]))
+        XCTAssertEqual(speaker.room, "Tone 4 of 18 · 160 Hz")
+        XCTAssertEqual(speaker.gains, [0,0,0,-32,0,0,0,0,0])
+        XCTAssertFalse(speaker.paired)
+    }
+
     func testDashboardAddresses() {
         XCTAssertEqual(status("192.168.1.5", vpn: "10.1.2.3/32").dashboardURL?.absoluteString, "https://192.168.1.5")
         XCTAssertEqual(status(nil, vpn: "10.1.2.3/32").dashboardURL?.absoluteString, "https://10.1.2.3")

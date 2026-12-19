@@ -14,3 +14,4 @@ pub mod sdp;
 pub mod status;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub mod room;

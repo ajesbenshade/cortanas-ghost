@@ -822,6 +822,7 @@ pub enum ClientMsg {
         action: String,
     },
     SetListeningProfile(ListeningProfile),
+    RoomCalibration(String),
 }
 
 /// Full config mirror for dashboard editor

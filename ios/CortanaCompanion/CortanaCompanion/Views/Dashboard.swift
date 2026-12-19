@@ -29,6 +29,7 @@ struct AddressSheet: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text("On the same Wi-Fi or home VPN, enter your speaker’s IP address or local hostname.")
                     .foregroundStyle(.secondary)
+                if let url { NavigationLink("Controls and room tuning") { SpeakerControls(url: url) } }
                 TextField("Speaker address", text: $address).keyboardType(.URL)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().panel()
                 Button("Open Dashboard") {

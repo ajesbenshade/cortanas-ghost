@@ -388,7 +388,7 @@ impl Session {
         while self.streaming {
             tokio::select! {
                 _ = &mut read_loop => {}
-                _ = heartbeat.tick(), if wake.is_some() => {
+                _ = heartbeat.tick(), if wake.is_some() || crate::audio::room::active() => {
                     if write_event(writer, &WyomingEvent::new("ping", json!({}))).await.is_err() { break; }
                 }
                 mic_data = async {
@@ -400,6 +400,7 @@ impl Session {
                 } => {
                     match mic_data {
                         Some(samples) if !self.muted || self.listen_while_speaking => {
+                            if crate::audio::room::active() { continue; }
                             if let Some(detector) = wake.as_mut() {
                                 if std::time::Instant::now() >= until {
                                     if let Some(member) = detector.feed(&samples) {

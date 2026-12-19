@@ -63,6 +63,7 @@ pub fn render(container: &web_sys::Element) {
     render_source_volumes(&vol_row);
     dom::append(container, &vol_row);
 
+    room_panel(container);
     // ── Enhanced Bass (one-tap tone fix) ──
     dom::append(container, &section_header("Enhanced bass"));
     render_bass_boost(container);
@@ -1582,6 +1583,85 @@ fn update_drc_preset(active: Option<DrcPreset>) {
             } else {
                 dom::set_class(&el, "seg-btn");
             }
+        }
+    }
+}
+
+fn room_panel(container: &web_sys::Element) {
+    dom::append(container, &section_header("Room tuning"));
+    let panel = dom::el("div", "card", None);
+    let status = dom::el(
+        "div",
+        "card-title",
+        Some("Calibrate with the built-in microphones"),
+    );
+    status.set_id("room-status");
+    dom::set_attr(&status, "role", "status");
+    dom::append(&panel, &status);
+    dom::append(&panel,&dom::el("p","text-muted",Some("Pause music, leave any group and unmute the speaker. Keep the room quiet. The speaker plays 18 soft tones over 16 seconds. Set volume to 20–40% before you start.")));
+    let chart = dom::el("div", "room-curve", None);
+    for hz in encore_common::room::HZ {
+        let bar = dom::el("div", "", None);
+        let value = dom::el("div", "room-value", Some("·"));
+        value.set_id(&format!("room-{hz}"));
+        dom::append(&bar, &value);
+        dom::append(&bar, &dom::el("small", "", Some(&hz.to_string())));
+        dom::append(&chart, &bar);
+    }
+    dom::append(&panel, &chart);
+    dom::append(
+        &panel,
+        &dom::el(
+            "small",
+            "text-muted",
+            Some("Correction in dB · Frequency in Hz"),
+        ),
+    );
+    let actions = dom::el("div", "room-actions", None);
+    for (label, action) in [
+        ("Play test tones", "start"),
+        ("Stop", "stop"),
+        ("Undo", "undo"),
+        ("Reset", "reset"),
+    ] {
+        let btn = dom::el(
+            "button",
+            if action == "start" {
+                "btn btn-primary"
+            } else {
+                "btn"
+            },
+            Some(label),
+        );
+        dom::on_click(&btn, move || {
+            if crate::dom::admin_token_value().is_none() {
+                if let Some(el) = dom::get_el("room-status") {
+                    dom::set_text(&el, "Pair this browser in Settings first.");
+                }
+                return;
+            }
+            crate::ws::send_msg(&ClientMsg::RoomCalibration(action.into()));
+        });
+        dom::append(&actions, &btn);
+    }
+    dom::append(&panel, &actions);
+    dom::append(container, &panel);
+    crate::ws::send_msg(&ClientMsg::RoomCalibration("status".into()));
+}
+
+pub fn room_status(value: &serde_json::Value) {
+    if let Some(el) = dom::get_el("room-status") {
+        dom::set_text(&el, value["data"].as_str().unwrap_or("Ready"));
+    }
+    for (i, hz) in encore_common::room::HZ.iter().enumerate() {
+        if let Some(el) = dom::get_el(&format!("room-{hz}")) {
+            let db = value["gains"][i].as_f64().unwrap_or_default() / 10.;
+            dom::set_text(&el, &format!("{db:.1}"));
+            dom::set_style(
+                &el,
+                "border-bottom",
+                &format!("{}px solid var(--accent)", 1. - db * 5.),
+            );
         }
     }
 }

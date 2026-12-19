@@ -141,3 +141,6 @@
     .nav-item, .card, .app-logo { transition: none; }
 }
 #led-ring-canvas { display: block; margin-inline: auto; }
+.room-curve { display:grid; grid-template-columns:repeat(9,1fr); text-align:center; margin:18px 0 6px; font-size:clamp(10px,2.6vw,13px); font-variant-numeric:tabular-nums; gap:3px; }
+.room-value { height:48px; color:var(--accent); border-bottom:1px solid var(--border-strong); }
+.room-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
