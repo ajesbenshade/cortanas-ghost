@@ -102,6 +102,7 @@ pub fn render(segments: &[String], container: &web_sys::Element) {
         None => {
             section_title(container, "Settings", None);
             render_menu(container, TOP, "settings");
+            pairing(container);
         }
         Some("system") => render_system(&segments[1..], container),
         Some("network") => sub_page(
@@ -265,4 +266,40 @@ fn render_menu(container: &web_sys::Element, items: &[Link], base: &str) {
 fn not_found(container: &web_sys::Element, what: &str) {
     let el = crate::components::async_state::empty(&format!("Unknown settings page: {}", what));
     dom::append(container, &el);
+}
+
+fn pairing(container: &web_sys::Element) {
+    use wasm_bindgen::JsCast;
+    if !dom::api_origin().starts_with("https://") { return; }
+    let panel = dom::el("div", "card settings-body", None);
+    dom::set_style(&panel, "margin-top", "16px");
+    dom::append(&panel, &dom::el("div", "card-title", Some("Speaker access")));
+    let label = dom::el("p", "text-muted", Some("Use the administrator token from your speaker’s USB setup. Only pair on a trusted HTTPS connection."));
+    label.set_id("access-feedback");
+    dom::append(&panel, &label);
+    let input = dom::create_el("input");
+    dom::set_attr(&input, "type", "password");
+    dom::set_attr(&input, "placeholder", "Administrator token");
+    dom::set_attr(&input, "aria-label", "Administrator token");
+    dom::set_style(&input, "width", "100%");
+    dom::set_style(&input, "margin", "12px 0");
+    dom::append(&panel, &input);
+    let btn = dom::el("button", "btn btn-primary", Some("Pair browser"));
+    dom::on_click(&btn, move || {
+        let field = input.unchecked_ref::<web_sys::HtmlInputElement>();
+        let token = field.value();
+        if !token.trim().is_empty() {
+            dom::set_text(&label, "Checking access…");
+            dom::save_admin_token(token.trim());
+            field.set_value("");
+        }
+    });
+    dom::append(&panel, &btn);
+    let forget = dom::el("button", "btn", Some("Forget access"));
+    dom::on_click(&forget, || {
+        dom::clear_admin_token();
+        dom::window().location().reload().ok();
+    });
+    dom::append(&panel, &forget);
+    dom::append(container, &panel);
 }

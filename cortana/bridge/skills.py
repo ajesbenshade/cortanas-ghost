@@ -127,9 +127,36 @@ async def weather(http: httpx.AsyncClient) -> str:
 
 # ---------- timers ----------
 
+DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "invoke-bridge"
+
+
 class Timers:
-    def __init__(self) -> None:
+    def __init__(self, path: Path = DATA_DIR / "timers.json") -> None:
+        self.path = path
         self.running: dict[str, tuple[float, asyncio.Task]] = {}  # label -> (ends at, task)
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({name: end for name, (end, _) in self.running.items()}))
+        tmp.replace(self.path)
+
+    def restore(self) -> None:
+        try:
+            saved = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            print(f"Could not restore timers: {exc}")
+            return
+        if not isinstance(saved, dict):
+            return
+        current = time.time()
+        for label, end in saved.items():
+            if (isinstance(end, (float, int)) and current - LATE_OK <= end < float("inf")
+                    and label not in self.running):
+                self.running[label] = (end, asyncio.create_task(self._ring(label, max(0, end-current))))
+        self.save()
 
     def start(self, seconds: int, label: str) -> str:
         label = label.strip().lower() or "timer"
@@ -140,11 +167,20 @@ class Timers:
             label = f"{label} {n}"
         ends = time.time() + seconds
         self.running[label] = (ends, asyncio.create_task(self._ring(label, seconds)))
+        try:
+            self.save()
+        except OSError:
+            self.running.pop(label)[1].cancel()
+            raise
         return label
 
-    async def _ring(self, label: str, seconds: int) -> None:
+    async def _ring(self, label: str, seconds: float) -> None:
         await asyncio.sleep(seconds)
         self.running.pop(label, None)
+        try:
+            self.save()
+        except OSError as exc:
+            print(f"Could not update timer file: {exc}")
         name = "Your timer" if label == "timer" else f"Your {label} timer"
         await alerts.put({"text": f"{name} is done.", "repeat": True})
 
@@ -152,10 +188,13 @@ class Timers:
         label = label.strip().lower()
         if label and label not in self.running:   # "the pasta one" -> "pasta"
             label = next((k for k in self.running if label in k or k in label), "")
+            if not label:
+                return []
         names = [label] if label else (list(self.running)[-1:] if self.running else [])
         for name in names:
             _, task = self.running.pop(name)
             task.cancel()
+        self.save()
         return names
 
     def describe(self) -> str:
@@ -179,7 +218,6 @@ timers = Timers()
 
 # ---------- alarms and reminders ----------
 
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "invoke-bridge"
 _DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 _REPEATS = {"daily": list(range(7)), "weekdays": list(range(5)), "weekends": [5, 6]}
 LATE_OK = 15 * 60  # still go off up to 15 min late (e.g. after a restart); older ones are dropped

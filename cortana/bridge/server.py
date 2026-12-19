@@ -150,6 +150,7 @@ async def lifespan(app: FastAPI):
     sync = [asyncio.create_task(music.speaker_sync(speaker_http)),
             asyncio.create_task(music.speaker_commands(speaker_http))]
     # Alarms and reminders; alarm greetings are written in Cortana's voice.
+    skills.timers.restore()
     skills.briefing_writer = say_once
     sync.append(asyncio.create_task(skills.schedule.run()))
     yield

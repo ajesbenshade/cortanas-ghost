@@ -15,11 +15,12 @@ use tracing::{debug, info, warn};
 const ADMIN_AUTH_TYPE: &str = "encore-admin-auth";
 
 /// WebSocket upgrade handler at /ws.
-pub async fn ws_handler(
+pub(super) async fn ws_handler(
+    axum::extract::ConnectInfo(link): axum::extract::ConnectInfo<super::Link>,
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, link.usb))
 }
 
 /// Maximum time to wait for a WebSocket write before dropping the client.
@@ -27,7 +28,7 @@ pub async fn ws_handler(
 /// stall the tokio runtime (which would starve the watchdog and other tasks).
 const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, usb: bool) {
     info!("WebSocket: client connected");
     let mut rx = state.ws_tx.subscribe();
     let mut authenticated = false;
@@ -110,9 +111,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        debug!("WebSocket: received text: {}", text);
+
                         if let Some(token) = parse_admin_auth(&text) {
                             authenticated = super::auth::supplied_token_is_valid(&token);
+                            let status = serde_json::json!({"type":"Access","data":authenticated});
+                            if socket.send(Message::Text(status.to_string().into())).await.is_err() { break; }
                             if !authenticated {
                                 warn!("WebSocket: rejected administrator authentication");
                             } else {
@@ -122,10 +125,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                         }
                         match serde_json::from_str::<ClientMsg>(&text) {
                             Ok(client_msg) => {
-                                debug!("WebSocket: ClientMsg: {:?}", client_msg);
+
                                 if message_requires_admin(&client_msg)
                                     && !authenticated
-                                    && super::auth::admin_token_is_provisioned()
+                                    && !(matches!(client_msg, ClientMsg::SetWifi(_))
+                                        && usb && !super::auth::admin_token_is_provisioned())
                                 {
                                     warn!(
                                         "WebSocket: rejected unauthenticated privileged message"
@@ -146,10 +150,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                         debug!("WebSocket: received {} binary bytes", data.len());
                         match rkyv::from_bytes::<ClientMsg, rkyv::rancor::Error>(&data) {
                             Ok(client_msg) => {
-                                debug!("WebSocket: ClientMsg (rkyv): {:?}", client_msg);
+
                                 if message_requires_admin(&client_msg)
                                     && !authenticated
-                                    && super::auth::admin_token_is_provisioned()
+                                    && !(matches!(client_msg, ClientMsg::SetWifi(_))
+                                        && usb && !super::auth::admin_token_is_provisioned())
                                 {
                                     warn!(
                                         "WebSocket: rejected unauthenticated binary privileged message"

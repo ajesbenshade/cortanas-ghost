@@ -76,13 +76,20 @@ fn token_matches(header_value: Option<&str>, expected: &[u8]) -> bool {
     else {
         return false;
     };
-    candidate.ct_eq(expected).unwrap_u8() == 1
+    !expected.is_empty() && candidate.ct_eq(expected).unwrap_u8() == 1
 }
 
 pub fn supplied_token_is_valid(candidate: &str) -> bool {
     std::fs::read_to_string(ADMIN_TOKEN_PATH)
         .ok()
-        .is_some_and(|expected| candidate.as_bytes().ct_eq(expected.trim().as_bytes()).unwrap_u8() == 1)
+        .is_some_and(|expected| {
+            !expected.trim().is_empty()
+                && candidate
+                    .as_bytes()
+                    .ct_eq(expected.trim().as_bytes())
+                    .unwrap_u8()
+                    == 1
+        })
 }
 
 pub fn admin_token_is_provisioned() -> bool {
@@ -107,6 +114,14 @@ fn error(status: StatusCode, message: &'static str) -> Response {
 }
 
 pub async fn require_admin(req: Request, next: Next) -> Response {
+    if matches!(req.uri().path(), "/api/setup/complete" | "/api/admin/token")
+        && !req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<super::Link>>()
+            .is_some_and(|link| link.0.usb)
+    {
+        return error(StatusCode::FORBIDDEN, "connect by USB over HTTPS to pair");
+    }
     if !requires_admin(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
@@ -143,7 +158,12 @@ pub async fn require_admin(req: Request, next: Next) -> Response {
 }
 
 pub async fn reject_cleartext_management(req: Request, next: Next) -> Response {
-    if requires_admin(req.method(), req.uri().path()) {
+    if requires_admin(req.method(), req.uri().path())
+        || matches!(
+            req.uri().path(),
+            "/api/setup/complete" | "/api/admin/token" | "/ws"
+        )
+    {
         return error(
             StatusCode::UPGRADE_REQUIRED,
             "management requests require HTTPS",
@@ -152,20 +172,10 @@ pub async fn reject_cleartext_management(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-pub async fn admin_token_handler(req: Request) -> Response {
-    let usb_link = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .is_some_and(|peer| {
-            matches!(peer.0.ip(), std::net::IpAddr::V4(ip) if ip.octets()[..3] == [10, 55, 55])
-        });
-    if !usb_link {
-        return error(
-            StatusCode::FORBIDDEN,
-            "token retrieval requires the USB link",
-        );
+pub async fn admin_token_handler() -> Response {
+    if !admin_token_is_provisioned() {
+        return error(StatusCode::CONFLICT, "complete setup first");
     }
-
     match ensure_admin_token() {
         Ok(token) => Json(json!({ "admin_token": token })).into_response(),
         Err(e) => {

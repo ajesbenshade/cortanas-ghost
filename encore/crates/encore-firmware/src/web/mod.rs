@@ -358,13 +358,16 @@ impl Subsystem for WebSubsystem {
         };
 
         let mut shutdown = ctx.shutdown;
-        axum::serve(tls_listener, app)
-            .with_graceful_shutdown(async move {
-                shutdown.recv().await.ok();
-                info!("Web: shutdown signal received");
-            })
-            .await
-            .context("HTTPS server")?;
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<Link>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.recv().await.ok();
+            info!("Web: shutdown signal received");
+        })
+        .await
+        .context("HTTPS server")?;
 
         Ok(())
     }
@@ -568,6 +571,25 @@ async fn renew_certs_when_due(
     }
 }
 
+// Only a TLS connection terminating on the USB interface can claim a speaker.
+#[derive(Clone, Copy)]
+struct Link {
+    usb: bool,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for Link {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        let usb = stream
+            .io()
+            .get_ref()
+            .0
+            .local_addr()
+            .is_ok_and(|a| a.ip() == std::net::Ipv4Addr::new(10, 55, 55, 1))
+            && matches!(stream.remote_addr().ip(), std::net::IpAddr::V4(ip) if ip.octets()[..3] == [10,55,55]);
+        Self { usb }
+    }
+}
+
 /// TLS-wrapping listener that implements axum's Listener trait.
 struct TlsListener {
     tcp: tokio::net::TcpListener,
@@ -652,7 +674,6 @@ async fn run_http_portal(
         .route("/api/factory-reset", post(api::factory_reset_handler))
         .route("/api/admin/token", get(auth::admin_token_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
-        .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)
         .with_state(app_state.clone());
 

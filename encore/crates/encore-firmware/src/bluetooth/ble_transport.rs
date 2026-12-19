@@ -318,6 +318,11 @@ fn listener() -> Result<OwnedFd> {
             address_type: 1, // BDADDR_LE_PUBLIC
         },
     )?;
+    // Linux BT_SECURITY_MEDIUM requires encryption before exchanging credentials.
+    let security = [2u8, 0];
+    if unsafe { libc::setsockopt(fd.as_raw_fd(), 274, 4, security.as_ptr().cast(), 2) } < 0 {
+        return Err(io::Error::last_os_error()).context("require encrypted BLE link");
+    }
     if unsafe { libc::listen(fd.as_raw_fd(), 4) } < 0 {
         return Err(io::Error::last_os_error()).context("ATT listen");
     }

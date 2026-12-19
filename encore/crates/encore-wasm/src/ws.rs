@@ -90,6 +90,18 @@ fn do_connect(backoff_ms: i32) {
     // onmessage — JSON text
     let onmessage = Closure::wrap(Box::new(|e: MessageEvent| {
         if let Some(text) = e.data().as_string() {
+            if text.contains("\"Access\"") {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if value["type"] == "Access" {
+                        let ok = value["data"] == true;
+                        if !ok { crate::dom::clear_admin_token(); }
+                        if let Some(label) = crate::dom::get_el("access-feedback") {
+                            crate::dom::set_text(&label, if ok { "Paired with this speaker." } else { "Invalid token. Try again." });
+                        }
+                        return;
+                    }
+                }
+            }
             match serde_json::from_str::<ServerMsg>(&text) {
                 Ok(msg) => dispatch(msg),
                 Err(err) => {
