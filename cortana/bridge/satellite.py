@@ -243,18 +243,13 @@ async def ring_listening() -> None:
     global _ring_warned
     if not Cfg.listen_color or not Cfg.found:
         return
-    import ssl
-
-    import websockets
-
-    r, g, b = (int(v) for v in Cfg.listen_color.split(","))
-    msg = {"type": "SetLed", "data": {"kind": "Breathe", "r": r, "g": g, "b": b,
-                                       "period_ms": Cfg.listen_period_ms}}
-    ctx = ssl.create_default_context()
-    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE  # Encore's cert is self-signed
+    from speaker_control import commands, ROOT
+    if not (ROOT / "speaker.token").exists():
+        return
     try:
-        async with websockets.connect(f"wss://{Cfg.found}/ws", ssl=ctx, open_timeout=2) as ws:
-            await ws.send(json.dumps(msg))
+        r,g,b = map(int,Cfg.listen_color.split(","))
+        await commands(os.getenv("CONTROL_HOST") or Cfg.found, [("SetLed", {
+            "kind":"Breathe","r":r,"g":g,"b":b,"period_ms":Cfg.listen_period_ms})])
     except Exception as e:
         if not _ring_warned:  # say it once; the stock animation still shows
             print(f"  (couldn't set the ring color: {e})")
@@ -360,6 +355,8 @@ class Link:
         self.barge_phraser = Phraser()
         self.barge_checked = 0.0
         self.barge_task: asyncio.Task | None = None
+        self.member = ""
+        self.whisper = False
         self.last_heard = time.monotonic()  # last event from the speaker
 
     async def transcribe(self, pcm: np.ndarray) -> str:
@@ -396,6 +393,9 @@ class Link:
 
             async def push(pcm: bytes) -> None:
                 nonlocal sent
+                from quick import quiet
+                if quiet() or (self.whisper and os.getenv("WHISPER_MODE") == "1"):
+                    pcm = (np.frombuffer(pcm,dtype="<i2") * .35).astype("<i2").tobytes()
                 for i in range(0, len(pcm), step):
                     if self.barge.is_set():
                         return
@@ -448,7 +448,7 @@ class Link:
         await send(self.writer, "transcript", {"text": request})
         t0 = time.monotonic()
         try:
-            r = await self.http.post("/v1/ask", json={"text": request, "session": Cfg.session})
+            r = await self.http.post("/v1/ask", json={"text": request, "session": Cfg.session + ("/"+self.member if self.member else "")})
             r.raise_for_status()
             reply = r.json()["reply"]
             music_playing = bool(r.json().get("music_playing"))
@@ -539,12 +539,15 @@ class Link:
     async def stand_down(self, why: str) -> None:
         """Leave the conversation and turn the ring off."""
         print(f"  ({why}; say Hey Cortana to start again)")
+        self.member = ""
         self.mode = None
         await self.duck(False)
         # An empty reply is the one message that makes Encore turn the ring off.
         fmt = {"rate": 22050, "width": 2, "channels": 1}
         await send(self.writer, "audio-start", fmt)
         await send(self.writer, "audio-stop")
+
+        await send(self.writer, "local-idle")
 
     def check_wake_early(self) -> None:
         """While someone is still talking, look for the name every half second
@@ -578,6 +581,7 @@ class Link:
         if self.wake_task:
             await self.wake_task
         lit, self.lit, self.wake_checked = self.lit, False, 0.0
+        self.whisper = np.percentile(np.abs(pcm.astype(float)), 95) < 850
         seconds = len(pcm) / RATE
         if seconds < 0.4:
             return
@@ -629,6 +633,12 @@ class Link:
             while True:
                 kind, _data, payload = await recv(self.reader)
                 self.last_heard = time.monotonic()
+                if kind in ("local-wake", "run-pipeline") and not self.busy:
+                    self.member = _data.get("member","")
+                    self.mode = "armed"
+                    self.mode_until = time.monotonic() + Cfg.followup_window
+                    await send(self.writer,"detection",{"name":"local"})
+                    continue
                 if kind != "audio-chunk" or not payload:
                     continue
                 if self.speaking and Cfg.barge_in:

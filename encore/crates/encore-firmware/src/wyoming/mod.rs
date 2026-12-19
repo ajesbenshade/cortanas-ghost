@@ -382,9 +382,15 @@ impl Session {
         };
         tokio::pin!(read_loop);
 
+        let mut wake = crate::wakeword::local::LocalWake::load();
+        let mut until = std::time::Instant::now();
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
         while self.streaming {
             tokio::select! {
                 _ = &mut read_loop => {}
+                _ = heartbeat.tick(), if wake.is_some() => {
+                    if write_event(writer, &WyomingEvent::new("ping", json!({}))).await.is_err() { break; }
+                }
                 mic_data = async {
                     if let Some(ref mut consumer) = mic_rx {
                         consumer.rx.recv().await
@@ -394,6 +400,16 @@ impl Session {
                 } => {
                     match mic_data {
                         Some(samples) if !self.muted || self.listen_while_speaking => {
+                            if let Some(detector) = wake.as_mut() {
+                                if std::time::Instant::now() >= until {
+                                    if let Some(member) = detector.feed(&samples) {
+                                        until = std::time::Instant::now()+std::time::Duration::from_secs(20);
+                                        let trigger = WyomingEvent::new("local-wake",json!({"member":member}));
+                                        if write_event(writer,&trigger).await.is_err(){break;}
+                                    }
+                                    continue;
+                                }
+                            }
                             // Convert i16 samples to raw bytes for Wyoming audio-chunk
                             let bytes: Vec<u8> = samples.iter()
                                 .flat_map(|s| s.to_le_bytes())
@@ -430,6 +446,10 @@ impl Session {
                             // restore below and leave the satellite permanently deaf on
                             // every future reconnect. Log and break so cleanup + restore
                             // run and the accept loop can take a fresh connection.
+                            if ev.event_type == "local-idle" {until = std::time::Instant::now();}
+                            if ev.event_type == "audio-stop" && until > std::time::Instant::now() {
+                                until = std::time::Instant::now()+std::time::Duration::from_secs(16);
+                            }
                             if let Err(e) = self.handle_event(ev, writer, ctx).await {
                                 warn!("Wyoming: handle_event error: {}, disconnecting", e);
                                 break;
@@ -453,6 +473,7 @@ impl Session {
                     }
                 } => {
                     if trigger.is_some() {
+                        until = std::time::Instant::now()+std::time::Duration::from_secs(20);
                         info!("Wyoming: PTT trigger received, sending run-pipeline");
                         let pipeline = WyomingEvent::new("run-pipeline", json!({
                             "start_stage": "wake",

@@ -8,6 +8,7 @@
 //! (tract + openWakeWord ONNX) drops in by implementing the trait.
 
 pub mod detector;
+pub mod local;
 
 #[cfg(target_os = "linux")]
 use crate::audio::capture::CaptureConsumer;

@@ -165,6 +165,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Invoke voice bridge", lifespan=lifespan)
 
 import music  # noqa: E402  (Apple Music by voice; see music.py)
+import quick
 import skills  # noqa: E402  (clock, timers and weather; see skills.py)
 
 app.include_router(music.router)
@@ -463,6 +464,10 @@ async def ask_copilot(messages: list[dict], model: str) -> str:
 
 
 async def chat(session: str, user_text: str) -> str:
+    host = os.getenv("CONTROL_HOST", "")
+    direct = await quick.quick(user_text, host)
+    if direct is not None:
+        return direct
     history = histories[session]
     # Music requests go straight to the player; the model never sees them.
     done = await music.try_handle(user_text)
