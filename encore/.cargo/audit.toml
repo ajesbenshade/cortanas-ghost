@@ -18,12 +18,4 @@ ignore = [
     # which librespot 0.8 does not accept.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
-
-    # rustls-webpki 0.102 via rumqttc 0.24 and librespot-core's hyper-proxy2:
-    # certificate-validation bugs. That copy is only used for MQTT over TLS and
-    # for an HTTPS proxy in librespot, and Encore configures neither.
-    "RUSTSEC-2026-0049",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
 ]
