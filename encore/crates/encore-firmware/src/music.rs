@@ -38,7 +38,11 @@ fn notify() -> &'static Notify {
 
 /// Current status with the speaker's own fields filled in.
 pub fn current() -> MusicStatus {
-    let mut s = STATUS.lock().map(|g| g.clone()).unwrap_or_default().unwrap_or_default();
+    let mut s = STATUS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+        .unwrap_or_default();
     s.volume = VOLUME.load(Ordering::Relaxed);
     s
 }

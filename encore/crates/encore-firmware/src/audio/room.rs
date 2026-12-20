@@ -54,7 +54,8 @@ pub fn capture(samples: &[i32]) {
     let frame = FRAME.load(Acquire);
     let position = frame.saturating_sub(WARMUP) % STEP;
     let quiet = (RATE..RATE + 18000).contains(&frame);
-    if !quiet && !(frame >= WARMUP && (12480..28800).contains(&position)) {
+    let measuring = frame >= WARMUP && (12480..28800).contains(&position);
+    if !quiet && !measuring {
         return;
     }
     if let Ok(mut buf) = CAPTURE.try_lock() {

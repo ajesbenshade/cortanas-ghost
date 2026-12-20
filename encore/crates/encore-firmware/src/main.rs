@@ -86,7 +86,9 @@ async fn main() -> anyhow::Result<()> {
             Some("--extract-update") | Some("--verify-installed")
         ) {
             if args.len() != 4 {
-                eprintln!("usage: encore-firmware (--extract-update|--verify-installed) PACKAGE OUTPUT");
+                eprintln!(
+                    "usage: encore-firmware (--extract-update|--verify-installed) PACKAGE OUTPUT"
+                );
                 std::process::exit(2);
             }
             let result = if args[1] == "--extract-update" {
@@ -343,7 +345,11 @@ async fn main() -> anyhow::Result<()> {
         let playback_flag = audio.playback_active_flag();
         let mic_test_active = audio.mic_test_flag();
         let thermal_flag = audio.thermal_flag();
-        let room = audio::room::Controller::new(audio.add_source().slot, thermal_flag.clone(), ws_tx.clone());
+        let room = audio::room::Controller::new(
+            audio.add_source().slot,
+            thermal_flag.clone(),
+            ws_tx.clone(),
+        );
 
         mgr.start(Box::new(audio));
 
@@ -988,20 +994,18 @@ async fn main() -> anyhow::Result<()> {
                             let old_mesh_enabled = existing.bluetooth.mesh_enabled;
                             let mesh_enabled = config.bluetooth_mesh_enabled;
                             let cfg = config.to_file_merge(&existing);
-                            if cfg
-                                .network
-                                .ap_password
-                                .as_deref()
-                                .is_some_and(|password| {
-                                    !encore_common::config::ap_password_is_valid(password)
-                                })
-                            {
+                            if cfg.network.ap_password.as_deref().is_some_and(|password| {
+                                !encore_common::config::ap_password_is_valid(password)
+                            }) {
                                 warn!("ClientMsg: invalid AP password rejected");
                                 continue;
                             }
-                            if cfg.network.ap_ssid.as_deref().is_some_and(|ssid| {
-                                !encore_common::config::ap_ssid_is_valid(ssid)
-                            }) {
+                            if cfg
+                                .network
+                                .ap_ssid
+                                .as_deref()
+                                .is_some_and(|ssid| !encore_common::config::ap_ssid_is_valid(ssid))
+                            {
                                 warn!("ClientMsg: invalid AP SSID rejected");
                                 continue;
                             }
@@ -1093,10 +1097,14 @@ async fn main() -> anyhow::Result<()> {
                         }
                         ClientMsg::RoomCalibration(action) => room.command(&action),
                         ClientMsg::SetListeningProfile(profile) => {
-                            use encore_common::protocol::{ListeningProfile, DrcPreset};
                             use audio::subsystem::AudioCmd;
+                            use encore_common::protocol::{DrcPreset, ListeningProfile};
                             let _ = audio_tx.send(AudioCmd::Profile(profile)).await;
-                            let compression = if profile == ListeningProfile::Night { DrcPreset::LateNight } else { DrcPreset::Gentle };
+                            let compression = if profile == ListeningProfile::Night {
+                                DrcPreset::LateNight
+                            } else {
+                                DrcPreset::Gentle
+                            };
                             let _ = audio_tx.send(AudioCmd::SetDrcPreset(compression)).await;
                         }
                         ClientMsg::SetEqEnabled(enabled) => {

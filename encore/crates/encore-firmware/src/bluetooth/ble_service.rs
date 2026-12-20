@@ -412,29 +412,29 @@ impl Service {
         let mut packet = [0u8; 517];
         while !stop.load(Ordering::Relaxed) {
             let (scan_done, result_done) = self.poll_workers();
-            if scan_done {
-                if !publish(
+            if scan_done
+                && !publish(
                     &fd,
                     &mut att,
                     Characteristic::WifiScan,
                     &mut self.next_id,
                     &self.scan,
                     stop,
-                ) {
-                    break;
-                }
+                )
+            {
+                break;
             }
-            if result_done {
-                if !publish(
+            if result_done
+                && !publish(
                     &fd,
                     &mut att,
                     Characteristic::ProvisionResult,
                     &mut self.next_id,
                     &self.result,
                     stop,
-                ) {
-                    break;
-                }
+                )
+            {
+                break;
             }
             if Instant::now() >= status_at {
                 status_at = Instant::now() + Duration::from_secs(1);
@@ -567,7 +567,7 @@ fn bounded_text(text: &str) -> &str {
 fn scan_json(networks: &mut Vec<ble_scan::ScanNetwork>) -> Value {
     loop {
         let value = json!({"v":1,"scanning":false,"networks":networks});
-        if serde_json::to_vec(&value).map_or(false, |v| v.len() <= MAX_JSON) {
+        if serde_json::to_vec(&value).is_ok_and(|v| v.len() <= MAX_JSON) {
             return value;
         }
         if networks.pop().is_none() {
@@ -587,6 +587,67 @@ fn set_value(
     }
     att.set_read_value(characteristic, &bytes).ok()?;
     Some(bytes)
+}
+
+fn publish(
+    fd: &OwnedFd,
+    att: &mut AttServer,
+    characteristic: Characteristic,
+    next_id: &mut u8,
+    value: &Value,
+    stop: &AtomicBool,
+) -> bool {
+    let Some(bytes) = set_value(att, characteristic, value) else {
+        return true;
+    };
+    if att.notifications_enabled(characteristic) {
+        let id = *next_id;
+        *next_id = next_id.wrapping_add(1);
+        let Ok(packets) = att.notify(characteristic, id, &bytes) else {
+            return true;
+        };
+        for packet in packets {
+            if !send_packet(fd, &packet, stop) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn send_packet(fd: &OwnedFd, bytes: &[u8], stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        let sent = unsafe {
+            libc::send(
+                fd.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent >= 0 {
+            return sent as usize == bytes.len();
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return false;
+        }
+        let mut pollfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pollfd, 1, TICK.as_millis() as i32) } < 0
+            && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+        {
+            return false;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -680,65 +741,4 @@ mod tests {
         assert_eq!(value["scanning"], false);
         assert!(encore_common::ble::encode_message(1, &bytes, 20).is_ok());
     }
-}
-
-fn publish(
-    fd: &OwnedFd,
-    att: &mut AttServer,
-    characteristic: Characteristic,
-    next_id: &mut u8,
-    value: &Value,
-    stop: &AtomicBool,
-) -> bool {
-    let Some(bytes) = set_value(att, characteristic, value) else {
-        return true;
-    };
-    if att.notifications_enabled(characteristic) {
-        let id = *next_id;
-        *next_id = next_id.wrapping_add(1);
-        let Ok(packets) = att.notify(characteristic, id, &bytes) else {
-            return true;
-        };
-        for packet in packets {
-            if !send_packet(fd, &packet, stop) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn send_packet(fd: &OwnedFd, bytes: &[u8], stop: &AtomicBool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-        let sent = unsafe {
-            libc::send(
-                fd.as_raw_fd(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
-        };
-        if sent >= 0 {
-            return sent as usize == bytes.len();
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if error.kind() != io::ErrorKind::WouldBlock {
-            return false;
-        }
-        let mut pollfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pollfd, 1, TICK.as_millis() as i32) } < 0
-            && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
-        {
-            return false;
-        }
-    }
-    false
 }

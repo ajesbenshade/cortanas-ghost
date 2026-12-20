@@ -1097,7 +1097,7 @@ mod tests {
         let encoded = frame.encode().unwrap();
         assert_eq!(encoded, [0xc7, 0x42, 0x87, 1, 2]);
         assert_eq!(Frame::decode(&encoded).unwrap(), frame);
-        assert_eq!(Frame::decode(&[0xc7, 0, 0x80]).unwrap().more, true);
+        assert!(Frame::decode(&[0xc7, 0, 0x80]).unwrap().more);
     }
 
     #[test]
@@ -1137,7 +1137,7 @@ mod tests {
         let frames = encode_message(1, &payload, 4).unwrap();
         assert_eq!(Frame::decode(&frames[127]).unwrap().sequence, 127);
         assert_eq!(
-            encode_message(1, &vec![4; 129], 4),
+            encode_message(1, &[4; 129], 4),
             Err(FrameError::MessageTooLarge)
         );
         let mut reassembler = Reassembler::new();
@@ -1415,7 +1415,7 @@ mod tests {
             Err(NotifyError::NotificationsDisabled)
         );
         let notifications = server
-            .notify(Characteristic::WifiScan, 7, &vec![3; 40])
+            .notify(Characteristic::WifiScan, 7, &[3; 40])
             .unwrap();
         assert!(notifications.iter().all(|pdu| pdu.len() <= DEFAULT_MTU));
         assert_eq!(read_u16(&notifications[0][1..3]), HANDLE_WIFI_SCAN_VALUE);

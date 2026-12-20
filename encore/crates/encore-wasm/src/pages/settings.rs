@@ -270,10 +270,15 @@ fn not_found(container: &web_sys::Element, what: &str) {
 
 fn pairing(container: &web_sys::Element) {
     use wasm_bindgen::JsCast;
-    if !dom::api_origin().starts_with("https://") { return; }
+    if !dom::api_origin().starts_with("https://") {
+        return;
+    }
     let panel = dom::el("div", "card settings-body", None);
     dom::set_style(&panel, "margin-top", "16px");
-    dom::append(&panel, &dom::el("div", "card-title", Some("Speaker access")));
+    dom::append(
+        &panel,
+        &dom::el("div", "card-title", Some("Speaker access")),
+    );
     let label = dom::el("p", "text-muted", Some("Use the administrator token from your speaker’s USB setup. Only pair on a trusted HTTPS connection."));
     label.set_id("access-feedback");
     dom::append(&panel, &label);
@@ -297,7 +302,7 @@ fn pairing(container: &web_sys::Element) {
     dom::append(&panel, &btn);
     let forget = dom::el("button", "btn", Some("Forget access"));
     dom::on_click(&forget, || {
-        dom::clear_admin_token();
+        dom::forget_admin_token();
         dom::window().location().reload().ok();
     });
     dom::append(&panel, &forget);

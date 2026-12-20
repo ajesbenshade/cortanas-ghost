@@ -13,9 +13,18 @@ pub fn render(container: &web_sys::Element) {
 
     let (boot_source, safe_mode) = crate::state::with(|s| (s.boot_source.clone(), s.safe_mode));
     let firmware_label = match boot_source.as_str() {
-        "next" => format!("Cortana's Ghost · Encore v{} (OTA next)", encore_common::VERSION),
-        "rootfs" if safe_mode => format!("Cortana's Ghost · Encore v{} (safe mode)", encore_common::VERSION),
-        "rootfs" => format!("Cortana's Ghost · Encore v{} (rootfs)", encore_common::VERSION),
+        "next" => format!(
+            "Cortana's Ghost · Encore v{} (OTA next)",
+            encore_common::VERSION
+        ),
+        "rootfs" if safe_mode => format!(
+            "Cortana's Ghost · Encore v{} (safe mode)",
+            encore_common::VERSION
+        ),
+        "rootfs" => format!(
+            "Cortana's Ghost · Encore v{} (rootfs)",
+            encore_common::VERSION
+        ),
         "lsync" => format!("Cortana's Ghost · Encore v{}", encore_common::VERSION),
         "dev" => format!("Cortana's Ghost · Encore v{} (dev)", encore_common::VERSION),
         _ => format!("Cortana's Ghost · Encore v{}", encore_common::VERSION),
@@ -92,7 +101,11 @@ Linux: chrome://settings/certificates \u{2192} Authorities \u{2192} Import",
     let proj_title = dom::el("div", "card-title", Some("Project"));
     dom::append(&proj_card, &proj_title);
 
-    let desc = dom::el("div", "", Some("Cortana's Ghost: the Harman Kardon Invoke as Cortana again"));
+    let desc = dom::el(
+        "div",
+        "",
+        Some("Cortana's Ghost: the Harman Kardon Invoke as Cortana again"),
+    );
     dom::append(&proj_card, &desc);
     let desc2 = dom::el("div", "text-sm text-muted mt-8", Some("Built on Encore, the open-source community firmware for the Harman Kardon Invoke by Scott Norton (github.com/ScottNorton/Encore), with a local voice bridge, Apple Music and AirPlay."));
     dom::append(&proj_card, &desc2);
@@ -101,7 +114,11 @@ Linux: chrome://settings/certificates \u{2192} Authorities \u{2192} Import",
     dom::set_class(&repo_link, "text-sm");
     dom::set_style(&repo_link, "display", "inline-block");
     dom::set_style(&repo_link, "margin-top", "8px");
-    dom::set_attr(&repo_link, "href", "https://github.com/ajesbenshade/cortanas-ghost");
+    dom::set_attr(
+        &repo_link,
+        "href",
+        "https://github.com/ajesbenshade/cortanas-ghost",
+    );
     dom::set_attr(&repo_link, "target", "_blank");
     dom::set_attr(&repo_link, "rel", "noopener");
     dom::set_text(&repo_link, "github.com/ajesbenshade/cortanas-ghost");

@@ -541,7 +541,7 @@ pub fn check_setup_status() {
 }
 
 async fn pair_admin_token_over_usb(origin: &str) {
-    if dom::admin_authorization().is_some() {
+    if !dom::auto_pair_allowed() || dom::admin_authorization().is_some() {
         return;
     }
     let url = format!("{origin}/api/admin/token");
@@ -856,7 +856,10 @@ pub fn set_connect_mode(active: bool) {
 pub fn update_device_name(name: &str) {
     if let Some(el) = dom::get_el("device-name") {
         // Don't show redundant name if it matches the brand
-        if name.eq_ignore_ascii_case("encore") || name.eq_ignore_ascii_case("cortana's ghost") || name.is_empty() {
+        if name.eq_ignore_ascii_case("encore")
+            || name.eq_ignore_ascii_case("cortana's ghost")
+            || name.is_empty()
+        {
             dom::set_text(&el, "");
             dom::remove_class(&el, "visible");
         } else {

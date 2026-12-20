@@ -486,7 +486,11 @@ fn build_acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<tokio_rust
         .context("parse TLS private key")?
         .ok_or_else(|| anyhow::anyhow!("no private key in PEM"))?;
 
-    let config = ServerConfig::builder()
+    // Keep the ARMv7 ring backend used by rcgen. It supports classical TLS only.
+    #[allow(deprecated)]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let config = ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .context("TLS single cert")?;
@@ -631,13 +635,8 @@ impl axum::serve::Listener for TlsListener {
 
 /// Run HTTP server on port 80.
 ///
-/// Plain HTTP is only for links that cannot do TLS: AP clients mid-setup
-/// (192.168.43.0/24) and the USB RNDIS admin link (10.55.55.0/24), where
-/// there is no trusted-cert path and a 308 to HTTPS would strand the browser
-/// on the self-signed cert. Those peers get the full dashboard + API over
-/// HTTP, exactly as before. Everyone else gets `/ca.crt` for trust bootstrap
-/// and a 308 to HTTPS for everything else, so the API (config, OTA flash,
-/// /ws) never runs cleartext on the LAN.
+/// Keep the CA download and captive portal probes reachable before trust
+/// setup. The dashboard requires a secure WebSocket even on USB and AP.
 async fn run_http_portal(
     https_port: u16,
     mut shutdown: broadcast::Receiver<()>,
@@ -733,8 +732,7 @@ fn on_local_link(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Port-80 gate: local-link peers pass through (full dashboard + API over
-/// HTTP), everyone else gets `/ca.crt` or a 308 to HTTPS.
+/// Upgrade dashboard and management requests on every interface.
 async fn http_local_gate(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -745,7 +743,7 @@ async fn http_local_gate(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         // No peer info — fail closed, upgrade to HTTPS.
         .is_some_and(|ci| on_local_link(ci.0.ip()));
-    if local || req.uri().path() == "/ca.crt" {
+    if (local && is_captive_portal_probe(req.uri().path())) || req.uri().path() == "/ca.crt" {
         return next.run(req).await;
     }
     let host = req

@@ -518,7 +518,12 @@ impl Session {
                 ctx.health.inc_msg();
                 self.send_voice_cmd(VoiceCmd::PipelineStarted);
                 self.send_led(crate::led::LedCmd::Animate(
-                    encore_common::protocol::LedAnimation::Breathe { r: 0, g: 175, b: 190, period_ms: 1700 },
+                    encore_common::protocol::LedAnimation::Breathe {
+                        r: 0,
+                        g: 175,
+                        b: 190,
+                        period_ms: 1700,
+                    },
                 ));
             }
 
@@ -529,7 +534,12 @@ impl Session {
             "voice-stopped" => {
                 debug!("Wyoming: voice stopped");
                 self.send_led(crate::led::LedCmd::Animate(
-                    encore_common::protocol::LedAnimation::Spin { r: 18, g: 72, b: 205, speed: 2 },
+                    encore_common::protocol::LedAnimation::Spin {
+                        r: 18,
+                        g: 72,
+                        b: 205,
+                        speed: 2,
+                    },
                 ));
             }
 
@@ -570,17 +580,29 @@ impl Session {
                 self.send_voice_cmd(VoiceCmd::TtsStarted);
                 use encore_common::protocol::{LedAnimation, LedFrame};
                 let cue = match event.data.get("cue").and_then(|v| v.as_str()) {
-                    Some("alert") => LedAnimation::Pulse { r: 235, g: 113, b: 8 },
-                    Some("alarm") => LedAnimation::Custom {
-                        frames: (0..300u16).map(|n| {
-                            let t = n.min(150);
-                            LedFrame {
-                                colors: [((50 + t) as u8, (t * 4 / 5) as u8, (t / 4) as u8); 13],
-                                duration_ms: 33,
-                            }
-                        }).collect(),
+                    Some("alert") => LedAnimation::Pulse {
+                        r: 235,
+                        g: 113,
+                        b: 8,
                     },
-                    _ => LedAnimation::Breathe { r: 185, g: 182, b: 172, period_ms: 950 },
+                    Some("alarm") => LedAnimation::Custom {
+                        frames: (0..300u16)
+                            .map(|n| {
+                                let t = n.min(150);
+                                LedFrame {
+                                    colors: [((50 + t) as u8, (t * 4 / 5) as u8, (t / 4) as u8);
+                                        13],
+                                    duration_ms: 33,
+                                }
+                            })
+                            .collect(),
+                    },
+                    _ => LedAnimation::Breathe {
+                        r: 185,
+                        g: 182,
+                        b: 172,
+                        period_ms: 950,
+                    },
                 };
                 self.send_led(crate::led::LedCmd::Animate(cue));
             }
@@ -639,7 +661,11 @@ impl Session {
                     .unwrap_or(false);
                 info!(
                     "Wyoming: listen while speaking {}",
-                    if self.listen_while_speaking { "on" } else { "off" }
+                    if self.listen_while_speaking {
+                        "on"
+                    } else {
+                        "off"
+                    }
                 );
             }
 

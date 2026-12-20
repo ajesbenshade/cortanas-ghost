@@ -1570,7 +1570,9 @@ fn mixer_thread(
             }
 
             // Room correction is local, even on the leader of a stereo pair.
-            if !testing { room.apply(&mut mix_buf); }
+            if !testing {
+                room.apply(&mut mix_buf);
+            }
             // Compute per-channel levels (stereo interleaved: L R L R ...)
             let frames = samples_per_period / 2;
             for i in 0..frames {

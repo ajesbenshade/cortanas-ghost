@@ -2480,22 +2480,49 @@ mod tests {
 }
 
 /// Opt-in listening profiles. Reserve the final bands for room correction.
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ListeningProfile { Music, Podcast, Cinema, Night }
+#[derive(
+    Archive,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum ListeningProfile {
+    Music,
+    Podcast,
+    Cinema,
+    Night,
+}
 
 impl ListeningProfile {
     pub fn curve(self, volume: u8) -> EqState {
         let lift = (50 - i16::from(volume)).clamp(0, 40);
         let gains = match self {
-            Self::Music => [lift, 0, 0, lift/3],
+            Self::Music => [lift, 0, 0, lift / 3],
             Self::Podcast => [-35, -10, 25, 0],
-            Self::Cinema => [15 + lift/2, -10, 15, 5],
+            Self::Cinema => [15 + lift / 2, -10, 15, 5],
             Self::Night => [-55, -15, 20, -15],
         };
-        let mut state = EqState { preset: None, ..EqState::default() };
+        let mut state = EqState {
+            preset: None,
+            ..EqState::default()
+        };
         for (i, freq_hz) in [95, 300, 2600, 8500].into_iter().enumerate() {
-            state.bands[i] = EqBand { freq_hz, gain_cb:gains[i], q_x10:8,
-                filter_type:match i {0=>FilterType::LowShelf, 3=>FilterType::HighShelf, _=>FilterType::Peak} };
+            state.bands[i] = EqBand {
+                freq_hz,
+                gain_cb: gains[i],
+                q_x10: 8,
+                filter_type: match i {
+                    0 => FilterType::LowShelf,
+                    3 => FilterType::HighShelf,
+                    _ => FilterType::Peak,
+                },
+            };
         }
         state
     }
@@ -2503,7 +2530,7 @@ impl ListeningProfile {
 
 #[test]
 fn adaptive_loudness_tapers_at_high_volume() {
-    assert_eq!(ListeningProfile::Music.curve(70).bands[0].gain_cb,0);
-    assert_eq!(ListeningProfile::Music.curve(10).bands[0].gain_cb,40);
+    assert_eq!(ListeningProfile::Music.curve(70).bands[0].gain_cb, 0);
+    assert_eq!(ListeningProfile::Music.curve(10).bands[0].gain_cb, 40);
     assert!(ListeningProfile::Night.curve(10).bands[0].gain_cb < 0);
 }

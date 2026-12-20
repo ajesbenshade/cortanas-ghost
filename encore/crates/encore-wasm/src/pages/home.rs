@@ -61,7 +61,15 @@ pub fn update() {
     let bt_active = source == "bluetooth";
     let music_active = source == "music";
     if let Some(w) = dom::get_el("stage-spotify-wrap") {
-        dom::set_style(&w, "display", if bt_active || music_active { "none" } else { "" });
+        dom::set_style(
+            &w,
+            "display",
+            if bt_active || music_active {
+                "none"
+            } else {
+                ""
+            },
+        );
     }
     if spotify_enabled && !bt_active && !music_active {
         crate::pages::spotify::update();
@@ -206,7 +214,11 @@ fn render_music_nowplaying(container: &web_sys::Element) {
         dom::on_click(&btn, move || {
             let action = if action.is_empty() {
                 let playing = crate::state::with(|s| s.music.as_ref().is_some_and(|m| m.playing));
-                if playing { "pause" } else { "play" }
+                if playing {
+                    "pause"
+                } else {
+                    "play"
+                }
             } else {
                 action
             };
@@ -220,7 +232,9 @@ fn render_music_nowplaying(container: &web_sys::Element) {
     let hint = dom::el(
         "div",
         "text-sm text-muted mt-8",
-        Some("Say \u{201C}Hey Cortana, play\u{2026}\u{201D} or AirPlay to \u{201C}Cortana\u{201D}."),
+        Some(
+            "Say \u{201C}Hey Cortana, play\u{2026}\u{201D} or AirPlay to \u{201C}Cortana\u{201D}.",
+        ),
     );
     hint.set_id("stage-music-hint");
     dom::append(&card, &hint);
@@ -244,14 +258,28 @@ fn update_music_nowplaying(active: bool) {
             dom::set_style(&el, "display", if text.is_empty() { "none" } else { "" });
         }
     };
-    set("stage-music-service", if m.service.is_empty() { "Music" } else { &m.service });
+    set(
+        "stage-music-service",
+        if m.service.is_empty() {
+            "Music"
+        } else {
+            &m.service
+        },
+    );
     // Some AirPlay senders (videos, browsers, a Mac's system sound) send no track info.
     let fallback = if m.service.is_empty() {
         "Music over Wi-Fi".to_string()
     } else {
         format!("Playing from {}", m.service)
     };
-    set("stage-music-title", if m.title.is_empty() { &fallback } else { &m.title });
+    set(
+        "stage-music-title",
+        if m.title.is_empty() {
+            &fallback
+        } else {
+            &m.title
+        },
+    );
     set("stage-music-artist", &m.artist);
     set("stage-music-album", &m.album);
     set(
