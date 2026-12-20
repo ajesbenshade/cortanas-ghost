@@ -269,14 +269,7 @@ fn hci_response(packet: &[u8], opcode: u16) -> Option<(u8, bool)> {
 fn drain_stale(fd: RawFd) {
     let mut buf = [0u8; 260];
     loop {
-        let n = unsafe {
-            libc::recv(
-                fd,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
         if n > 0 {
             continue;
         }
@@ -474,7 +467,7 @@ where
                                 }
                             }
                         }
-                        continue
+                        continue;
                     }
                     Err(err) => return Err(err),
                 }

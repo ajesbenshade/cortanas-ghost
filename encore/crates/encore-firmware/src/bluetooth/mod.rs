@@ -166,7 +166,11 @@ pub struct BluetoothSubsystem {
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
-    ble_config: Option<(mpsc::Sender<crate::network::NetworkCmd>, crate::network::NetworkStateCache, Arc<crate::ble_gate::BleGate>)>,
+    ble_config: Option<(
+        mpsc::Sender<crate::network::NetworkCmd>,
+        crate::network::NetworkStateCache,
+        Arc<crate::ble_gate::BleGate>,
+    )>,
 }
 
 impl BluetoothSubsystem {
@@ -489,7 +493,12 @@ impl Subsystem for BluetoothSubsystem {
         };
 
         let ble_service = self.ble_config.as_ref().and_then(|(tx, state, gate)| {
-            match ble_service::start(self.device_name.clone(), tx.clone(), state.clone(), gate.clone()) {
+            match ble_service::start(
+                self.device_name.clone(),
+                tx.clone(),
+                state.clone(),
+                gate.clone(),
+            ) {
                 Ok(service) => Some(service),
                 Err(error) => {
                     warn!("Bluetooth: BLE provisioning could not start: {error}");
@@ -821,7 +830,11 @@ impl BluetoothSubsystem {
     /// Process a management event.
     async fn handle_mgmt_event(&mut self, mgmt: &mut mgmt::MgmtSocket, event: mgmt::MgmtEvent) {
         match event {
-            mgmt::MgmtEvent::DeviceConnected { addr, name, addr_type: 0 } => {
+            mgmt::MgmtEvent::DeviceConnected {
+                addr,
+                name,
+                addr_type: 0,
+            } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
                 // Prefer the EIR name; if the source didn't send one, fall back to
                 // a name we learned on a past connection, then to "Unknown".

@@ -108,7 +108,14 @@ fn do_connect(backoff_ms: i32) {
                             crate::dom::clear_admin_token();
                         }
                         if let Some(label) = crate::dom::get_el("access-feedback") {
-                            crate::dom::set_text(&label, if ok { "Paired with this speaker." } else { "Invalid token. Try again." });
+                            crate::dom::set_text(
+                                &label,
+                                if ok {
+                                    "Paired with this speaker."
+                                } else {
+                                    "Invalid token. Try again."
+                                },
+                            );
                         }
                         return;
                     }
@@ -559,8 +566,7 @@ fn dispatch(msg: ServerMsg) {
             "sound",
             "AudioLevels" | "AudioSpectrum" | "AudioWaveform" | "MicLevels" | "VolumeChanged"
             | "EqState" | "DrcState" | "DspInfo" | "DacRegValue" | "DspSpiResponse"
-            | "AudioPowerState"
-            | "MusicStatus",
+            | "AudioPowerState" | "MusicStatus",
         ) => true,
         ("lights", "LedStateChanged") => true,
         ("speakers", "GroupStatus") => true,

@@ -8,16 +8,15 @@
 //! The audio goes into its own mixer slot, so the speaker's voice replies duck
 //! it automatically (the Wyoming slot is the voice slot) and the microphones
 //! keep streaming while music plays.
-#![cfg(target_os = "linux")]
 
 use crate::audio::mixer::MixerSlot;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use encore_common::protocol::SubsystemState;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 pub const DEFAULT_PORT: u16 = 10710;
@@ -37,7 +36,11 @@ pub struct NetAudioSubsystem {
 
 impl NetAudioSubsystem {
     pub fn new(slot: Arc<MixerSlot>, port: Option<u16>) -> Self {
-        Self { port: port.unwrap_or(DEFAULT_PORT), slot, group_cmd_tx: None }
+        Self {
+            port: port.unwrap_or(DEFAULT_PORT),
+            slot,
+            group_cmd_tx: None,
+        }
     }
 
     pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
@@ -47,9 +50,13 @@ impl NetAudioSubsystem {
     fn notify_group(&self, playing: bool) {
         if let Some(ref tx) = self.group_cmd_tx {
             let cmd = if playing {
-                crate::group::GroupCmd::LocalAudioStarted { source: "netaudio".into() }
+                crate::group::GroupCmd::LocalAudioStarted {
+                    source: "netaudio".into(),
+                }
             } else {
-                crate::group::GroupCmd::LocalAudioStopped { source: "netaudio".into() }
+                crate::group::GroupCmd::LocalAudioStopped {
+                    source: "netaudio".into(),
+                }
             };
             let _ = tx.try_send(cmd);
         }
@@ -92,11 +99,12 @@ impl NetAudioSubsystem {
             };
             carry.extend_from_slice(&buf[..n]);
             let usable = carry.len() / 4 * 4; // whole stereo frames only
-            // Music source volume (dashboard slider), applied in 24.8 fixed point.
-            let gain = crate::music::VOLUME.load(std::sync::atomic::Ordering::Relaxed) as i64 * 256 / 100;
+                                              // Music source volume (dashboard slider), applied in 24.8 fixed point.
+            let gain =
+                crate::music::VOLUME.load(std::sync::atomic::Ordering::Relaxed) as i64 * 256 / 100;
             let samples: Vec<i32> = carry[..usable]
                 .chunks_exact(2)
-                .map(|c| (((i16::from_le_bytes([c[0], c[1]]) as i64) << 16) * gain >> 8) as i32)
+                .map(|c| ((((i16::from_le_bytes([c[0], c[1]]) as i64) << 16) * gain) >> 8) as i32)
                 .collect();
             carry.drain(..usable);
 

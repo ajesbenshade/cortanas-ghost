@@ -208,77 +208,6 @@ impl VpnSubsystem {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use boringtun::noise::{Tunn, TunnResult};
-    use boringtun::x25519::{PublicKey, StaticSecret};
-
-    fn network(result: TunnResult<'_>) -> Vec<u8> {
-        match result {
-            TunnResult::WriteToNetwork(data) => data.to_vec(),
-            other => panic!("expected network packet, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn status_expires_and_clears_on_stop() {
-        let status = HandshakeStatus::new();
-        let now = Instant::now();
-        assert!(!status.connected_at(now));
-        {
-            let _guard = ClearHandshakeStatusOnDrop(&status);
-            status.set(Some(now));
-            assert!(status.connected_at(now));
-            assert!(status.connected_at(now + HANDSHAKE_STATUS_TTL - Duration::from_nanos(1)));
-            assert!(!status.connected_at(now + HANDSHAKE_STATUS_TTL));
-            status.set(Some(now + HANDSHAKE_STATUS_TTL));
-            assert!(status.connected_at(now + HANDSHAKE_STATUS_TTL));
-        }
-        assert!(!status.connected_at(now + HANDSHAKE_STATUS_TTL));
-    }
-
-    #[test]
-    fn only_authenticated_handshakes_update_status() {
-        let a_secret = StaticSecret::from([1u8; 32]);
-        let b_secret = StaticSecret::from([2u8; 32]);
-        let mut a = Tunn::new(
-            a_secret.clone(),
-            PublicKey::from(&b_secret),
-            None,
-            None,
-            1,
-            None,
-        );
-        let mut b = Tunn::new(b_secret, PublicKey::from(&a_secret), None, None, 2, None);
-        let mut buf = [0u8; 2048];
-
-        let init = network(a.format_handshake_initiation(&mut buf, false));
-        let mut invalid = init.clone();
-        invalid[40] ^= 1;
-        let result = b.decapsulate(None, &invalid, &mut buf);
-        assert!(!completed_handshake(&invalid, &result));
-
-        let cookie = [3u8, 0, 0, 0];
-        let mut cookie = cookie;
-        assert!(!completed_handshake(
-            &init,
-            &TunnResult::WriteToNetwork(&mut cookie)
-        ));
-
-        let result = b.decapsulate(None, &init, &mut buf);
-        assert!(completed_handshake(&init, &result));
-        let response = network(result);
-
-        let result = a.decapsulate(None, &response, &mut buf);
-        assert!(completed_handshake(&response, &result));
-        let keepalive = network(result);
-
-        let result = b.decapsulate(None, &keepalive, &mut buf);
-        assert!(!completed_handshake(&keepalive, &result));
-    }
-}
-
 /// Open /dev/net/tun and create a TUN interface via ioctl.
 /// Returns the raw fd (caller must manage lifetime).
 fn create_tun() -> Result<std::os::unix::io::OwnedFd> {
@@ -555,7 +484,9 @@ impl VpnSubsystem {
         info!("VPN: UDP socket bound, endpoint {}", endpoint);
 
         // ── Wrap TUN fd for async I/O ──
-        let tun_async = tokio::io::unix::AsyncFd::new(tun_fd)?;
+        // SAFETY: the sole OwnedFd is moved into AsyncFd. No code replaces
+        // or closes the descriptor through its borrowed raw handle.
+        let tun_async = unsafe { tokio::io::unix::AsyncFd::register(tun_fd) }?;
 
         ctx.health.set_state(SubsystemState::Running);
 
@@ -753,5 +684,76 @@ impl VpnSubsystem {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boringtun::noise::{Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+
+    fn network(result: TunnResult<'_>) -> Vec<u8> {
+        match result {
+            TunnResult::WriteToNetwork(data) => data.to_vec(),
+            other => panic!("expected network packet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_expires_and_clears_on_stop() {
+        let status = HandshakeStatus::new();
+        let now = Instant::now();
+        assert!(!status.connected_at(now));
+        {
+            let _guard = ClearHandshakeStatusOnDrop(&status);
+            status.set(Some(now));
+            assert!(status.connected_at(now));
+            assert!(status.connected_at(now + HANDSHAKE_STATUS_TTL - Duration::from_nanos(1)));
+            assert!(!status.connected_at(now + HANDSHAKE_STATUS_TTL));
+            status.set(Some(now + HANDSHAKE_STATUS_TTL));
+            assert!(status.connected_at(now + HANDSHAKE_STATUS_TTL));
+        }
+        assert!(!status.connected_at(now + HANDSHAKE_STATUS_TTL));
+    }
+
+    #[test]
+    fn only_authenticated_handshakes_update_status() {
+        let a_secret = StaticSecret::from([1u8; 32]);
+        let b_secret = StaticSecret::from([2u8; 32]);
+        let mut a = Tunn::new(
+            a_secret.clone(),
+            PublicKey::from(&b_secret),
+            None,
+            None,
+            1,
+            None,
+        );
+        let mut b = Tunn::new(b_secret, PublicKey::from(&a_secret), None, None, 2, None);
+        let mut buf = [0u8; 2048];
+
+        let init = network(a.format_handshake_initiation(&mut buf, false));
+        let mut invalid = init.clone();
+        invalid[40] ^= 1;
+        let result = b.decapsulate(None, &invalid, &mut buf);
+        assert!(!completed_handshake(&invalid, &result));
+
+        let cookie = [3u8, 0, 0, 0];
+        let mut cookie = cookie;
+        assert!(!completed_handshake(
+            &init,
+            &TunnResult::WriteToNetwork(&mut cookie)
+        ));
+
+        let result = b.decapsulate(None, &init, &mut buf);
+        assert!(completed_handshake(&init, &result));
+        let response = network(result);
+
+        let result = a.decapsulate(None, &response, &mut buf);
+        assert!(completed_handshake(&response, &result));
+        let keepalive = network(result);
+
+        let result = b.decapsulate(None, &keepalive, &mut buf);
+        assert!(!completed_handshake(&keepalive, &result));
     }
 }

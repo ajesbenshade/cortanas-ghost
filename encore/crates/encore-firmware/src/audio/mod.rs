@@ -13,6 +13,6 @@ pub mod mixer;
 pub mod pcm;
 pub mod resample;
 #[cfg(target_os = "linux")]
-pub mod subsystem;
-#[cfg(target_os = "linux")]
 pub mod room;
+#[cfg(target_os = "linux")]
+pub mod subsystem;

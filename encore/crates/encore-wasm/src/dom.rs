@@ -306,10 +306,24 @@ pub fn admin_token_value() -> Option<String> {
 }
 
 pub fn save_admin_token(token: &str) {
+    if !api_origin().starts_with("https://") {
+        return;
+    }
+    remove_local(&format!("{}:forgotten", admin_token_key()));
     set_local(&admin_token_key(), token);
     crate::ws::send_admin_auth();
 }
 
 pub fn clear_admin_token() {
     remove_local(&admin_token_key());
+}
+
+pub fn forget_admin_token() {
+    clear_admin_token();
+    set_local(&format!("{}:forgotten", admin_token_key()), "1");
+}
+
+pub fn auto_pair_allowed() -> bool {
+    api_origin().starts_with("https://")
+        && get_local(&format!("{}:forgotten", admin_token_key())).is_none()
 }

@@ -110,9 +110,7 @@ pub fn load_build_pair(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Check that `key_pem` is the private key for the first certificate in
-/// `cert_pem`. rustls does not make this check when a certificate is
-/// installed, so without it a mismatched pair would start up fine and then
-/// fail every handshake.
+/// `cert_pem` before passing the pair to the TLS provider.
 ///
 /// The key's public bytes must appear in the certificate. A key rcgen cannot
 /// read (for example the older SEC1 or PKCS#1 layouts) gets no verdict instead
@@ -240,7 +238,11 @@ mod tests {
         let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
             .context("parse key")?
             .context("no private key in PEM")?;
-        Ok(ServerConfig::builder()
+        // Keep the ARMv7 ring backend used by rcgen. It supports classical TLS only.
+        #[allow(deprecated)]
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        Ok(ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?)
     }
@@ -367,12 +369,10 @@ mod tests {
     }
 
     #[test]
-    fn rustls_alone_accepts_a_mismatched_pair() {
-        // Documents why check_pair exists: this rustls version installs a key
-        // that does not belong to the certificate without complaint.
+    fn rustls_rejects_a_mismatched_pair() {
         let (cert_a, _) = ephemeral_self_signed("encore.local", &[]).unwrap();
         let (_, key_b) = ephemeral_self_signed("encore.local", &[]).unwrap();
-        assert!(rustls_builder(cert_a.as_bytes(), key_b.as_bytes()).is_ok());
+        assert!(rustls_builder(cert_a.as_bytes(), key_b.as_bytes()).is_err());
     }
 
     #[test]

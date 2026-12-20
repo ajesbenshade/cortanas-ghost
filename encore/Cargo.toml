@@ -16,7 +16,7 @@ authors = ["Harman Kardon Invoke Community"]
 
 [workspace.dependencies]
 encore-common = { path = "crates/encore-common", default-features = false }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.51.6", features = ["full"] }
 rkyv = "0.8"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -37,12 +37,13 @@ librespot-connect = { version = "0.8", default-features = false, features = ["ru
 # the group-zone logic relies on to rename/suppress the Spotify Connect service.
 librespot-discovery = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-metadata = { version = "0.8", default-features = false }
-rumqttc = "0.24"
+# Home Assistant uses plain TCP only. Do not link the optional legacy TLS stack.
+rumqttc = { version = "0.24", default-features = false }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors"] }
 rust-embed = "8"
 libc = "0.2"
-tokio-rustls = { version = "0.25", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
 boringtun = { version = "0.7.0", default-features = false }
 base64 = "0.22"
@@ -83,3 +84,6 @@ librespot-audio = { path = "vendor/librespot-audio" }
 # Discovery::launch() returns Err without a compiled backend and tears the HTTP
 # server down with it.
 librespot-discovery = { path = "crates/vendored/librespot-discovery" }
+# hyper-proxy2 0.1.0 from crates.io, with the TLS adapters upgraded to
+# rustls 0.23. Remove this patch when librespot uses current adapters.
+hyper-proxy2 = { path = "vendor/hyper-proxy2" }

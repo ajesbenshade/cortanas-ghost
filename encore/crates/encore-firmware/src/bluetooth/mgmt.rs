@@ -111,7 +111,10 @@ impl MgmtSocket {
         let fd = l2cap::mgmt_socket().context("failed to create mgmt socket")?;
         l2cap::mgmt_bind(fd.as_raw_fd()).context("failed to bind mgmt socket")?;
         l2cap::set_nonblocking(fd.as_raw_fd()).context("failed to set mgmt nonblocking")?;
-        let async_fd = AsyncFd::new(fd).context("failed to create AsyncFd for mgmt")?;
+        // SAFETY: the sole OwnedFd is moved into AsyncFd. No code replaces
+        // or closes the descriptor through its borrowed raw handle.
+        let async_fd =
+            unsafe { AsyncFd::register(fd) }.context("failed to create AsyncFd for mgmt")?;
 
         let link_keys = load_link_keys_from_file().unwrap_or_default();
         info!(
