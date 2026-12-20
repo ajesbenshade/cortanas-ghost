@@ -51,6 +51,7 @@ final class LiveSpeaker: ObservableObject {
                         self.paired = packet["data"] as? Bool == true
                         guard self.paired else { self.disconnect(); self.feedback = "Pairing rejected. Check your speaker token."; return }
                         if !entered.isEmpty { self.credentials.store(TravelPreset(ssid: self.base.absoluteString, password: key)) }
+                        UserDefaults.standard.set(self.base.absoluteString, forKey: "lastSpeaker")
                         self.feedback = self.credentials.problem ?? "Connected"
                         self.send("RoomCalibration", "status")
                         self.send("RequestConfig")
@@ -69,6 +70,9 @@ final class LiveSpeaker: ObservableObject {
     func forget() {
         disconnect()
         if let key = token { credentials.store(TravelPreset(ssid: base.absoluteString, password: key), remove: true) }
+        if UserDefaults.standard.string(forKey: "lastSpeaker") == base.absoluteString {
+            UserDefaults.standard.removeObject(forKey: "lastSpeaker")
+        }
         feedback = credentials.problem ?? "Access removed"
     }
 

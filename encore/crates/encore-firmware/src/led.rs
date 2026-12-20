@@ -272,7 +272,18 @@ impl Subsystem for LedSubsystem {
                     }
 
                     // Volume arc overlay — render colored arc while countdown active
-                    if vol_arc_countdown > 0 {
+                    if crate::audio::room::muted() || crate::audio::room::active() {
+                        let cue = if crate::audio::room::muted() {
+                            LedAnimation::Solid { r: 180, g: 0, b: 0 }
+                        } else {
+                            LedAnimation::Breathe { r: 48, g: 160, b: 160, period_ms: 1500 }
+                        };
+                        let frame = render_frame(&cue, frame_num, self.brightness.max(15));
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            let _ = mcu.set_led_frames(&[frame], true);
+                        }
+                        is_first_frame = true;
+                    } else if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
                         let frame = render_frame(&LedAnimation::VolumeArc { level: self.volume }, frame_num, self.brightness);
                         if let Ok(mut mcu) = self.mcu.lock() {

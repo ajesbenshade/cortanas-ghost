@@ -40,6 +40,9 @@ pub fn mute(value: bool) {
         CANCEL.store(true, Release);
     }
 }
+pub fn muted() -> bool {
+    MUTED.load(Acquire)
+}
 pub fn active() -> bool {
     ACTIVE.load(Acquire)
 }

@@ -166,6 +166,7 @@ app = FastAPI(title="Invoke voice bridge", lifespan=lifespan)
 
 import music  # noqa: E402  (Apple Music by voice; see music.py)
 import quick
+import household
 import skills  # noqa: E402  (clock, timers and weather; see skills.py)
 
 app.include_router(music.router)
@@ -468,6 +469,9 @@ async def chat(session: str, user_text: str) -> str:
     direct = await quick.quick(user_text, host)
     if direct is not None:
         return direct
+    routine = await household.respond(session, user_text, host, state["http"])
+    if routine is not None:
+        return routine
     history = histories[session]
     # Music requests go straight to the player; the model never sees them.
     done = await music.try_handle(user_text)
@@ -607,6 +611,48 @@ async def transcribe_route(request: Request, hotwords: str = "", fast: bool = Fa
     except Exception as e:
         raise HTTPException(400, f"could not decode audio: {e}")
     return {"text": text}
+
+
+class ScheduleChange(BaseModel):
+    action: str
+    label: str = ""
+    seconds: int = 0
+    at: str = ""
+    days: str = "once"
+    music: str = ""
+    ident: str = ""
+
+
+@app.get("/v1/schedule", dependencies=[Depends(check_auth)])
+async def list_schedule():
+    timers = [{"id": "timer:" + name, "label": name, "kind": "timer", "next": end}
+              for name, (end, _) in skills.timers.running.items()]
+    return sorted(timers + skills.schedule.items, key=lambda item: item["next"])
+
+
+@app.post("/v1/schedule", dependencies=[Depends(check_auth)])
+async def change_schedule(change: ScheduleChange):
+    if max(len(change.label), len(change.music)) > 160:
+        raise HTTPException(422, "Choose a shorter name")
+    if change.action == "timer" and 1 <= change.seconds <= 86400:
+        skills.timers.start(change.seconds, change.label)
+    elif change.action == "alarm" and change.days in ("once", "daily", "weekdays", "weekends"):
+        if not skills.schedule.add_alarm(change.at, change.days, change.music, change.label):
+            raise HTTPException(422, "Invalid alarm time")
+    elif change.action == "reminder":
+        if not skills.schedule.add_reminder(change.at, change.label):
+            raise HTTPException(422, "Provide a reminder and a future date")
+    elif change.action == "cancel" and change.ident:
+        if change.ident.startswith("timer:"):
+            label = change.ident[6:]
+            if label not in skills.timers.running:
+                raise HTTPException(404, "Timer no longer running")
+            skills.timers.cancel(label)
+        elif not skills.schedule.cancel(ident=change.ident):
+            raise HTTPException(404, "Schedule changed")
+    else:
+        raise HTTPException(422, "Invalid schedule request")
+    return await list_schedule()
 
 
 @app.get("/v1/alerts", dependencies=[Depends(check_auth)])

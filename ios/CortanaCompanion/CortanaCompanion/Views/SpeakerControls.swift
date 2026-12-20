@@ -9,6 +9,7 @@ struct SpeakerControls: View {
     @State private var frequency = 1000
     @State private var brightness = 65.0
     @State private var confirm = false
+    @State private var schedule = false
     @State private var file = false
     @State private var uploading = false
     @State private var uploadStatus = ""
@@ -25,6 +26,8 @@ struct SpeakerControls: View {
                     sound
                     lights
                     groups
+                    Button("Timers, alarms and reminders") { schedule = true }.panel()
+                        .sheet(isPresented: $schedule) { NavigationStack { SpeakerSchedule() } }
                     firmware
                     Button("Forget speaker access", role: .destructive) { live.forget() }
                 } else {

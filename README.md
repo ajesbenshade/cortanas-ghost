@@ -402,3 +402,13 @@ The speaker measures ambient noise, then plays nine faded tones from 80 to 500 H
 Audio stays in temporary memory during the test. Only the current and previous curves are saved in /lsync/encore/room.json. Undo swaps those curves. Reset removes the correction. Each speaker applies its own correction after the group audio is shared. Tune each one separately before rejoining the group.
 
 This measures sound at the cabinet. It cannot determine how the room sounds at the sofa, correct reverberation or substitute for a calibrated measuring microphone. Acoustic performance still needs validation on physical Invoke hardware.
+
+### Optional companion and household features
+
+Pair over trusted HTTPS with the speaker administrator token from USB setup. The Lock Screen widget and Siri shortcut open controls for the last paired speaker. The schedule screen connects separately to the voice bridge. Provide its HTTPS hostname and port and BRIDGE_TOKEN. Use a trusted TLS endpoint in front of the bridge and set its token before exposing it. Schedule times use the bridge's local clock.
+
+Set CONTROL_HOST to the speaker hostname and place speaker-ca.crt and speaker.token under invoke-bridge in LOCALAPPDATA or your home directory. Keep these files private. Quiet responses use QUIET_HOURS (for example 22-7) and optional WHISPER_MODE=1.
+
+“Good morning” reads the time, local agenda, scheduled alerts and available weather. “Good night” selects Night mode when paired. MORNING_PLAYLIST and BEDTIME_PLAYLIST optionally request music. For a local calendar, provide agenda.json in the same bridge directory, for example `{"2026-12-19":["10 AM meeting"]}`. This is a local agenda file, without automatic calendar sync.
+
+HOUSEHOLD_MEMORY=1 enables “remember that …”, “my preferences” and “forget my preferences”. Notes are stored in preferences.sqlite per voice session. Enrolled wake templates can select a profile, but matches can be wrong and unrecognized users can share a session. Avoid sensitive information. The bridge does not add notes to model prompts. Configured speech services may still process requests and responses.

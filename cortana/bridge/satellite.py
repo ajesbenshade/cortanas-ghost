@@ -66,7 +66,7 @@ class Cfg:
     conversation_window = float(os.environ.get("CONVERSATION_WINDOW", "15"))
     # Ring while waiting for a request: "r,g,b" pulses that color through the
     # speaker's dashboard WebSocket; empty keeps Encore's stock animation.
-    listen_color = os.environ.get("LISTEN_COLOR", "0,90,255")
+    listen_color = os.environ.get("LISTEN_COLOR", "")
     listen_period_ms = int(os.environ.get("LISTEN_PERIOD_MS", "1400"))
     # Interrupting a reply ("Cortana, stop"). Needs firmware with
     # invoke-flash/11-patch-listen-while-speaking.py; older firmware ignores it.
@@ -365,7 +365,7 @@ class Link:
         r.raise_for_status()
         return r.json()["text"].strip()
 
-    async def speak(self, text: str, voice: str = "") -> None:
+    async def speak(self, text: str, voice: str = "", cue: str = "voice") -> None:
         """Say `text`. Returns early, and leaves self.barge set, if the user
         cuts in (see check_barge)."""
         self.barge.clear()
@@ -373,11 +373,11 @@ class Link:
         self.barge_checked = 0.0
         self.speaking = text
         try:
-            await self._speak(text, voice)
+            await self._speak(text, voice, cue)
         finally:
             self.speaking = ""
 
-    async def _speak(self, text: str, voice: str) -> None:
+    async def _speak(self, text: str, voice: str, cue: str) -> None:
         # The bridge streams the reply as it is made, so the first words play
         # while the rest is still being synthesized.
         async with self.http.stream("POST", "/v1/speak/stream",
@@ -386,7 +386,7 @@ class Link:
             rate, width, ch = int(r.headers["X-Audio-Rate"]), 2, 1
             frame = width * ch
             step = max(frame, (Cfg.max_event - 90) // frame * frame)
-            await send(self.writer, "audio-start", {"rate": rate, "width": width, "channels": ch})
+            await send(self.writer, "audio-start", {"rate": rate, "width": width, "channels": ch, "cue": cue})
             started = time.monotonic()
             self.spoke_at = started + 0.35  # after the lead-in silence
             sent = 0
@@ -671,7 +671,8 @@ class Link:
             try:
                 await self.duck(True)
                 # Short alerts twice, in case the first is missed.
-                await self.speak(f"{text} {text}" if alert.get("repeat") else text)
+                await self.speak(f"{text} {text}" if alert.get("repeat") else text,
+                                 cue="alert" if alert.get("repeat") else "alarm")
                 stopped = self.barge.is_set()
                 await self.duck(False)
                 if alert.get("music") and not stopped:

@@ -16,9 +16,19 @@ struct CortanaCompanionApp: App {
 }
 
 private struct CompanionRoot: View {
+    @AppStorage("openSpeaker") private var openSpeaker = false
+    @AppStorage("lastSpeaker") private var lastSpeaker = ""
     @StateObject private var central = SpeakerCentral()
     var body: some View {
         NavigationStack { NearbySpeakersView() }
             .environmentObject(central).tint(.ice)
+            .onOpenURL { url in
+                if url.scheme == "cortanacompanion" && url.host == "controls" { openSpeaker = true }
+            }
+            .sheet(isPresented: $openSpeaker) {
+                if let url = URL(string: lastSpeaker), url.scheme == "https" {
+                    NavigationStack { SpeakerControls(url: url) }.tint(.ice)
+                } else { AddressSheet() }
+            }
     }
 }
