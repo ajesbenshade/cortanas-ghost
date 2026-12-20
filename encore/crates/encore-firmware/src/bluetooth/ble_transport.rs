@@ -25,6 +25,8 @@ const LE_SET_SCAN_RESPONSE: u16 = 0x2009;
 const LE_SET_ADV_ENABLE: u16 = 0x200a;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_POLL_MS: i32 = 200;
+const ADV_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const HCI_STATUS_COMMAND_DISALLOWED: u8 = 0x0c;
 
 /// Service UUID advertised on air, in ATT/HCI little-endian byte order:
 /// c047a4a0-0001-4c7a-9b1e-5e6d7c8f9a01.
@@ -262,30 +264,95 @@ fn hci_response(packet: &[u8], opcode: u16) -> Option<(u8, bool)> {
     }
 }
 
-fn hci_command(fd: RawFd, opcode: u16, params: &[u8], stop: Option<&AtomicBool>) -> Result<()> {
+// Drop packets already queued on the raw HCI socket (e.g. late responses to a
+// command that timed out) so they cannot be mistaken for this command's reply.
+fn drain_stale(fd: RawFd) {
+    let mut buf = [0u8; 260];
+    loop {
+        let n = unsafe {
+            libc::recv(
+                fd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return;
+    }
+}
+
+/// Send an HCI command and return the controller's completion status.
+fn hci_command_status(
+    fd: RawFd,
+    opcode: u16,
+    params: &[u8],
+    stop: Option<&AtomicBool>,
+) -> Result<u8> {
     let len = u8::try_from(params.len()).context("HCI parameters too long")?;
     let mut packet = vec![1, opcode as u8, (opcode >> 8) as u8, len];
     packet.extend_from_slice(params);
+    drain_stale(fd);
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     send_packet(fd, &packet, deadline, stop)?;
     let mut buf = [0u8; 260];
     loop {
         let n = receive_packet(fd, &mut buf, deadline, stop)?;
         if let Some((status, complete)) = hci_response(&buf[..n], opcode) {
-            if status != 0 {
-                bail!("HCI command {opcode:#06x} failed with status {status:#04x}");
-            }
-            if complete {
-                return Ok(());
+            if status != 0 || complete {
+                return Ok(status);
             }
         }
     }
 }
 
+fn hci_command(fd: RawFd, opcode: u16, params: &[u8], stop: Option<&AtomicBool>) -> Result<()> {
+    let status = hci_command_status(fd, opcode, params, stop)?;
+    if status != 0 {
+        bail!("HCI command {opcode:#06x} failed with status {status:#04x}");
+    }
+    Ok(())
+}
+
+/// Wait briefly for Linux 3.8's hci_cc_le_set_adv_enable to finish its
+/// automatic LE_SET_ADV_DATA overwrite (Flags + TxPower + LocalName, no UUID)
+/// before writing our own payload.
+fn wait_for_kernel_adv_overwrite(fd: RawFd, stop: Option<&AtomicBool>) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut buf = [0u8; 260];
+    while let Ok(n) = receive_packet(fd, &mut buf, deadline, stop) {
+        if let Some((_, true)) = hci_response(&buf[..n], LE_SET_ADV_DATA) {
+            return;
+        }
+    }
+}
+
+/// (Re-)enable LE advertising and write our AD/scan-response payloads *after*
+/// LE_SET_ADV_ENABLE(1) so Linux 3.8's automatic LE_SET_ADV_DATA on enable
+/// cannot wipe out SERVICE_UUID_LE.
+fn enable_advertising(fd: RawFd, device_name: &str, stop: Option<&AtomicBool>) -> Result<()> {
+    match hci_command_status(fd, LE_SET_ADV_ENABLE, &[1], stop)? {
+        0 => wait_for_kernel_adv_overwrite(fd, stop),
+        HCI_STATUS_COMMAND_DISALLOWED => {}
+        status => bail!("HCI command {LE_SET_ADV_ENABLE:#06x} failed with status {status:#04x}"),
+    }
+    hci_command(fd, LE_SET_ADV_DATA, &advertising_data(), stop)?;
+    hci_command(fd, LE_SET_SCAN_RESPONSE, &scan_response(device_name), stop)?;
+    Ok(())
+}
+
 // HCI advertising data parameters contain a length and a 31-byte buffer.
 fn advertising_data() -> [u8; 32] {
     let mut data = [0u8; 32];
-    data[..4].copy_from_slice(&[21, 2, 0x01, 0x06]);
+    // Flags 0x02 = LE General Discoverable. The speaker is dual-mode (Classic
+    // BR/EDR audio shares this public address), so BR/EDR Not Supported (0x04)
+    // must not be set.
+    data[..4].copy_from_slice(&[21, 2, 0x01, 0x02]);
     data[4..6].copy_from_slice(&[17, 0x07]);
     data[6..22].copy_from_slice(&SERVICE_UUID_LE);
     data
@@ -377,14 +444,10 @@ where
             // ADV_IND, public own/peer address, all channels, no filter.
             let params = [0xa0, 0x00, 0xa0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0];
             hci_command(fd, LE_SET_ADV_PARAMETERS, &params, Some(&stop))?;
-            hci_command(fd, LE_SET_ADV_DATA, &advertising_data(), Some(&stop))?;
-            hci_command(
-                fd,
-                LE_SET_SCAN_RESPONSE,
-                &scan_response(device_name),
-                Some(&stop),
-            )?;
-            hci_command(fd, LE_SET_ADV_ENABLE, &[1], Some(&stop))?;
+            enable_advertising(fd, device_name, Some(&stop))?;
+            tracing::info!("BLE: LE advertising enabled");
+            let mut last_refresh = Instant::now();
+            let mut refresh_failed = false;
             while !stop.load(Ordering::Relaxed) {
                 let deadline = Instant::now() + Duration::from_millis(STOP_POLL_MS as u64);
                 match wait(listener.as_raw_fd(), libc::POLLIN, deadline, Some(&stop)) {
@@ -394,6 +457,23 @@ where
                             .downcast_ref::<io::Error>()
                             .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) =>
                     {
+                        // Idle: periodically re-assert advertising so a link-layer
+                        // disconnect or Classic BT interaction cannot leave it off.
+                        if last_refresh.elapsed() >= ADV_REFRESH_INTERVAL {
+                            last_refresh = Instant::now();
+                            match enable_advertising(fd, device_name, Some(&stop)) {
+                                Ok(()) => refresh_failed = false,
+                                Err(error) if stop.load(Ordering::Relaxed) => return Err(error),
+                                Err(error) => {
+                                    if !refresh_failed {
+                                        tracing::warn!(
+                                            "BLE: could not refresh LE advertising: {error:#}"
+                                        );
+                                    }
+                                    refresh_failed = true;
+                                }
+                            }
+                        }
                         continue
                     }
                     Err(err) => return Err(err),
@@ -420,9 +500,13 @@ where
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                tracing::info!("BLE: ATT client connected");
                 handle_client(client, &stop);
+                tracing::info!("BLE: ATT client disconnected");
                 if !stop.load(Ordering::Relaxed) {
-                    hci_command(fd, LE_SET_ADV_ENABLE, &[1], Some(&stop))?;
+                    enable_advertising(fd, device_name, Some(&stop))?;
+                    last_refresh = Instant::now();
+                    tracing::info!("BLE: LE advertising enabled");
                 }
             }
             Ok(())
@@ -455,7 +539,7 @@ mod tests {
     #[test]
     fn advertising_has_flags_and_little_endian_uuid() {
         let data = advertising_data();
-        assert_eq!(&data[..6], &[21, 2, 1, 6, 17, 7]);
+        assert_eq!(&data[..6], &[21, 2, 1, 2, 17, 7]);
         assert_eq!(
             &data[6..22],
             &[
