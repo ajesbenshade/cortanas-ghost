@@ -484,7 +484,9 @@ impl VpnSubsystem {
         info!("VPN: UDP socket bound, endpoint {}", endpoint);
 
         // ── Wrap TUN fd for async I/O ──
-        let tun_async = tokio::io::unix::AsyncFd::new(tun_fd)?;
+        // SAFETY: the sole OwnedFd is moved into AsyncFd. No code replaces
+        // or closes the descriptor through its borrowed raw handle.
+        let tun_async = unsafe { tokio::io::unix::AsyncFd::register(tun_fd) }?;
 
         ctx.health.set_state(SubsystemState::Running);
 
