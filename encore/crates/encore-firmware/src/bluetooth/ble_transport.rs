@@ -378,11 +378,11 @@ fn listener() -> Result<OwnedFd> {
             address_type: 1, // BDADDR_LE_PUBLIC
         },
     )?;
-    // Linux BT_SECURITY_MEDIUM requires encryption before exchanging credentials.
-    let security = [2u8, 0];
-    if unsafe { libc::setsockopt(fd.as_raw_fd(), 274, 4, security.as_ptr().cast(), 2) } < 0 {
-        return Err(io::Error::last_os_error()).context("require encrypted BLE link");
-    }
+    // Leave the ATT listener at BT_SECURITY_LOW: on Linux 3.8 (bt8xxx),
+    // BT_SECURITY_MEDIUM sends an unsolicited SMP Security Request without
+    // gating ATT traffic, and mgmt.rs does not persist BLE LTKs, which drops
+    // connections in <1s for dual-mode Classic-paired iPhones. Provisioning is
+    // gated at the application layer by BleGate.
     if unsafe { libc::listen(fd.as_raw_fd(), 4) } < 0 {
         return Err(io::Error::last_os_error()).context("ATT listen");
     }
