@@ -16,6 +16,8 @@ targets:
       properties:
         CFBundleURLTypes:
           - CFBundleURLSchemes: [cortanacompanion]
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
     sources:
       - CortanaCompanion
     dependencies:
