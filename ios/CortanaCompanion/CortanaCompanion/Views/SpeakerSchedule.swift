@@ -101,7 +101,7 @@ struct SpeakerSchedule: View {
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.httpBody = try JSONSerialization.data(withJSONObject: body)
                 }
-                let (bytes, response) = try await URLSession.shared.data(for: req)
+                let (bytes, response) = try await SpeakerTrust.session.data(for: req)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     status = "Check the bridge token, date and schedule details."; return
                 }

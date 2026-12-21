@@ -37,7 +37,7 @@ struct SpeakerControls: View {
                         SecureField("Administrator token", text: $token)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                         Button("Connect") { live.open(token); token = "" }.primaryAction()
-                        Text("Install and trust the speaker’s certificate first. Paired credentials stay in this iPhone’s Keychain.").font(.footnote)
+                        Text("The app verifies the speaker’s own certificate automatically. Paired credentials stay in this iPhone’s Keychain.").font(.footnote)
                     }.panel()
                 }
             }.padding()
@@ -169,7 +169,7 @@ struct SpeakerControls: View {
                             var req = URLRequest(url: live.base.appendingPathComponent("api/update"))
                             req.httpMethod = "POST"
                             req.setValue("Bearer "+token, forHTTPHeaderField: "Authorization")
-                            let (_, response) = try await URLSession.shared.upload(for: req, fromFile: url)
+                            let (_, response) = try await SpeakerTrust.session.upload(for: req, fromFile: url)
                             uploadStatus = (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0) ? "Verified. Reconnect after restart." : "Update rejected. Check signature and version."
                         } catch { uploadStatus = error.localizedDescription }
                     }

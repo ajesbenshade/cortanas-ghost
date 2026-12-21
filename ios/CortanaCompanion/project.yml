@@ -30,6 +30,7 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Reach your speaker’s dashboard on your local network."
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES
         INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Cortana Companion uses Bluetooth to find your Cortana speakers and set up their Wi-Fi."
         TARGETED_DEVICE_FAMILY: "1"
   SpeakerWidget:

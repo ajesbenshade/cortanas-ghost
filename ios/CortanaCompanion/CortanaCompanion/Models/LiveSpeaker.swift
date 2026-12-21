@@ -35,7 +35,7 @@ final class LiveSpeaker: ObservableObject {
         parts.scheme = "wss"
         parts.path = "/ws"
         guard let url = parts.url else { return }
-        let task = URLSession.shared.webSocketTask(with: url)
+        let task = SpeakerTrust.session.webSocketTask(with: url)
         socket = task
         feedback = "Connecting…"
         task.resume()
