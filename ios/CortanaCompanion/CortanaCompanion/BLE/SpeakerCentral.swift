@@ -147,7 +147,7 @@ final class SpeakerCentral: ObservableObject {
             if state == .available {
                 status = nil
                 networks = []
-                result = nil
+                if !provisioning { result = nil }
                 scanningWiFi = false
                 provisioning = false
             }
@@ -175,9 +175,12 @@ final class SpeakerCentral: ObservableObject {
                         provisioning = true
                         watchProvisioning()
                     }
-                    if value.status == .connected || value.status == .failed { provisioning = false }
+                    if value.status == .connected || value.status == .saved || value.status == .failed { provisioning = false }
                 }
             } catch { self.error = "The speaker sent an invalid response." }
+        case .stale(let id):
+            if selectedID == id, connection != .available { return }
+            speakers.removeAll { $0.id == id && $0.connection == .available }
         case .error(let message):
             error = message
             scanningWiFi = false
@@ -192,6 +195,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         case discovered(UUID, String, Int)
         case connection(UUID, NearbySpeaker.Connection)
         case message(CBUUID, Data)
+        case stale(UUID)
         case error(String)
     }
 
@@ -213,11 +217,21 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     private var writes: [(CBCharacteristic, Data)] = []
     private var writing = false
     private var messageID: UInt8 = 0
+    private var connectWork: DispatchWorkItem?
+    private var discoverWork: DispatchWorkItem?
+    private var writeWork: DispatchWorkItem?
+    private var staleTimer: DispatchSourceTimer?
+    private var refreshQueued = false
 
     init(emit: @escaping (Event) -> Void) {
         self.emit = emit
         super.init()
         central = CBCentralManager(delegate: self, queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.setEventHandler { [weak self] in self?.expireStale() }
+        timer.resume()
+        staleTimer = timer
     }
 
     private func startScanning() {
@@ -257,7 +271,9 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
             self.clearSession()
             self.current = peripheral
             peripheral.delegate = self
-            self.central.connect(peripheral)
+            self.emit(.connection(id, .connecting))
+            self.armConnectTimeout(for: peripheral)
+            self.central.connect(peripheral, options: nil)
         }
     }
 
@@ -274,9 +290,12 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     // Use the same framed read and notification handoff as the initial snapshot.
     func refreshStatus() {
         queue.async {
-            guard self.current?.state == .connected, self.reading == nil,
-                  self.pendingSubscriptions.isEmpty, self.readQueue.isEmpty,
+            guard self.current?.state == .connected,
                   self.characteristics[CortanaBLEUUIDs.status] != nil else { return }
+            if self.reading != nil || !self.pendingSubscriptions.isEmpty || !self.readQueue.isEmpty {
+                self.refreshQueued = true
+                return
+            }
             self.readQueue = [CortanaBLEUUIDs.status]
             self.readNext()
         }
@@ -302,6 +321,8 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
     }
 
     private func clearSession() {
+        cancelTimeouts()
+        refreshQueued = false
         announcedReady = false
         characteristics.removeAll()
         assemblers.removeAll()
@@ -319,14 +340,21 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
         writing = true
         let (characteristic, frame) = writes.removeFirst()
         peripheral.writeValue(frame, for: characteristic, type: .withResponse)
+        armWriteTimeout(for: peripheral)
     }
 
     private func readNext() {
         guard reading == nil, let peripheral = current else { return }
         guard !readQueue.isEmpty else {
-            guard !announcedReady else { return }
-            announcedReady = true
-            emit(.connection(peripheral.identifier, .connected))
+            if !announcedReady {
+                announcedReady = true
+                discoverWork?.cancel()
+                emit(.connection(peripheral.identifier, .connected))
+            }
+            if refreshQueued {
+                refreshQueued = false
+                refreshStatus()
+            }
             return
         }
         let uuid = readQueue.removeFirst()
@@ -352,6 +380,11 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
             current = nil
             peripherals.removeAll()
             lastSignal.removeAll()
+            if central.state == .unauthorized {
+                emit(.error("Allow Bluetooth access in Settings to find your speakers."))
+            } else if central.state == .poweredOff {
+                emit(.error("Turn on Bluetooth to find your speakers."))
+            }
         }
     }
 
@@ -368,6 +401,8 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard current?.identifier == peripheral.identifier else { return }
+        connectWork?.cancel()
+        armDiscoverTimeout(for: peripheral)
         peripheral.discoverServices([CortanaBLEUUIDs.service])
     }
 
@@ -481,10 +516,64 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, CBPerip
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         guard current?.identifier == peripheral.identifier else { return }
+        writeWork?.cancel()
         writing = false
         if error != nil {
             writes.removeAll()
             emit(.error("Bluetooth write failed. Reconnect and try again."))
         } else { writeNext() }
+    }
+
+    private func expireStale() {
+        let cutoff = Date().addingTimeInterval(-8)
+        let connected = current?.identifier
+        for (id, seen) in lastSignal where seen < cutoff && id != connected {
+            lastSignal[id] = nil
+            peripherals[id] = peripherals[id].flatMap { $0.state == .disconnected ? nil : $0 }
+            emit(.stale(id))
+        }
+    }
+
+    private func armConnectTimeout(for peripheral: CBPeripheral) {
+        connectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.current?.identifier == peripheral.identifier,
+                  peripheral.state != .connected else { return }
+            self.emit(.error("Bluetooth connection timed out. Move closer and try again."))
+            self.central.cancelPeripheralConnection(peripheral)
+        }
+        connectWork = work
+        queue.asyncAfter(deadline: .now() + 12, execute: work)
+    }
+
+    private func armDiscoverTimeout(for peripheral: CBPeripheral) {
+        discoverWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.current?.identifier == peripheral.identifier, !self.announcedReady else { return }
+            self.fail("Speaker Bluetooth setup timed out. Reconnect and try again.", peripheral: peripheral)
+        }
+        discoverWork = work
+        queue.asyncAfter(deadline: .now() + 10, execute: work)
+    }
+
+    private func armWriteTimeout(for peripheral: CBPeripheral) {
+        writeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.writing, self.current?.identifier == peripheral.identifier else { return }
+            self.writing = false
+            self.writes.removeAll()
+            self.emit(.error("Bluetooth write timed out. Reconnect and try again."))
+        }
+        writeWork = work
+        queue.asyncAfter(deadline: .now() + 8, execute: work)
+    }
+
+    private func cancelTimeouts() {
+        connectWork?.cancel()
+        discoverWork?.cancel()
+        writeWork?.cancel()
+        connectWork = nil
+        discoverWork = nil
+        writeWork = nil
     }
 }

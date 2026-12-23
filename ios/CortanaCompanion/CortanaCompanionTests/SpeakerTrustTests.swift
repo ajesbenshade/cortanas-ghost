@@ -105,4 +105,15 @@ yE9JILpVrQB2A/90kc+fS1ZN24+GzvfG6gIgQgxNkgmOiCezgOkgNZw5WIqADMrd
         XCTAssertEqual(SpeakerTrust.pinKey(host: "Cortana-White.local", port: 0), "cortana-white.local:443")
         XCTAssertEqual(SpeakerTrust.pinKey(host: "192.168.1.84", port: 443), "192.168.1.84:443")
     }
+
+    func testCAURLBuildsHTTPDownload() {
+        XCTAssertEqual(SpeakerTrust.caURL(host: "192.168.1.84")?.absoluteString, "http://192.168.1.84/ca.crt")
+        XCTAssertEqual(SpeakerTrust.caURL(host: "fd00::1")?.absoluteString, "http://[fd00::1]/ca.crt")
+    }
+
+    func testResetPinClearsStoredCertificate() throws {
+        let host = "192.168.1.84"
+        SpeakerTrust.shared.resetPin(for: host)
+        XCTAssertNil(SpeakerTrust.shared.lastFailure(for: host))
+    }
 }

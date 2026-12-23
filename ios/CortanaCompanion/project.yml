@@ -18,10 +18,19 @@ targets:
           - CFBundleURLSchemes: [cortanacompanion]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSBluetoothAlwaysUsageDescription: "Cortana Companion uses Bluetooth to find your Cortana speakers and set up their Wi-Fi."
+        NSLocalNetworkUsageDescription: "Reach your speaker’s dashboard on your local network."
+    entitlements:
+      path: CortanaCompanion.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.cortanasghost.companion
     sources:
       - CortanaCompanion
     dependencies:
       - target: SpeakerWidget
+      - sdk: WebKit.framework
+      - sdk: WidgetKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cortanasghost.companion
@@ -35,10 +44,16 @@ targets:
         INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES
         INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Cortana Companion uses Bluetooth to find your Cortana speakers and set up their Wi-Fi."
         TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_ENTITLEMENTS: CortanaCompanion.entitlements
   SpeakerWidget:
     type: app-extension
     platform: iOS
     sources: [SpeakerWidget]
+    entitlements:
+      path: SpeakerWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.cortanasghost.companion
     info:
       path: SpeakerWidget/Info.plist
       properties:
@@ -49,6 +64,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cortanasghost.companion.widget
         SKIP_INSTALL: YES
+        CODE_SIGN_ENTITLEMENTS: SpeakerWidget.entitlements
   CortanaCompanionTests:
     type: bundle.unit-test
     platform: iOS

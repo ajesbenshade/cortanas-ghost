@@ -120,7 +120,7 @@ enum ProvisionError: String, Codable, CaseIterable {
 }
 
 struct ProvisionResult: Codable {
-    enum State: String, Codable { case idle, connecting, connected, failed }
+    enum State: String, Codable { case idle, connecting, connected, saved, failed }
     let v: Int
     let status: State
     let ssid: String?

@@ -32,5 +32,9 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Cortana Companion uses Bluetooth to find your Cortana speakers and set up their Wi-Fi.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Reach your speaker’s dashboard on your local network.</string>
 </dict>
 </plist>

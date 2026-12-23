@@ -2,6 +2,13 @@ import Foundation
 import Security
 import Darwin
 
+enum TrustFailure: Equatable {
+    case unreachable
+    case certificateUnavailable
+    case certificateChanged
+    case untrusted
+}
+
 /// TLS trust for Cortana/Invoke speakers.
 ///
 /// Each speaker serves a certificate signed by its own self-signed
@@ -16,25 +23,39 @@ import Darwin
 /// - It trusts a connection only when the presented chain verifies against
 ///   that speaker's own Invoke Local CA, downloaded from the speaker's
 ///   http://<host>/ca.crt (the endpoint the firmware provides for this).
-/// - The CA is pinned per host on first use. A later CA change is accepted
-///   only if the new CA signed the previously pinned CA (a deliberate CA
-///   renewal keeps the old key); anything else is rejected.
+/// - The CA is pinned per host on first use. A later CA change is reported as
+///   `certificateChanged` until the user confirms Trust New Certificate.
 /// - Name matching is skipped only for these speaker hosts, because the
 ///   speaker certificate cannot list DHCP or VPN addresses. Signatures,
 ///   validity dates and the CA constraint are still checked.
-final class SpeakerTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+final class SpeakerTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionWebSocketDelegate, @unchecked Sendable {
     static let shared = SpeakerTrust()
 
     /// Session for speaker REST and WebSocket connections.
     static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = false
+        config.httpCookieStorage = nil
         return URLSession(configuration: config, delegate: shared, delegateQueue: nil)
+    }()
+
+    /// Session for the voice bridge. The bridge is not an Invoke speaker, so
+    /// LAN HTTPS uses system trust and local HTTP relies on ATS local networking.
+    static let bridgeSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config)
     }()
 
     private let lock = NSLock()
     private var memory: [String: Data] = [:]
+    private var failures: [String: TrustFailure] = [:]
     private let defaultsKey = "speakerCAPins"
     private let fetchLock = NSLock()
+    private let fetchQueue = DispatchQueue(label: "CortanaCompanion.ca-fetch")
 
     // MARK: Host scoping
 
@@ -68,6 +89,36 @@ final class SpeakerTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, 
         return false
     }
 
+    func lastFailure(for host: String?) -> TrustFailure? {
+        guard let host else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return failures[host.lowercased()]
+    }
+
+    func clearFailure(for host: String?) {
+        guard let host else { return }
+        lock.lock(); defer { lock.unlock() }
+        failures[host.lowercased()] = nil
+    }
+
+    func resetPin(for host: String, port: Int = 443) {
+        let key = Self.pinKey(host: host, port: port)
+        lock.lock(); defer { lock.unlock() }
+        memory[key] = nil
+        failures[host.lowercased()] = nil
+        var pins = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
+        pins[key] = nil
+        UserDefaults.standard.set(pins, forKey: defaultsKey)
+    }
+
+    /// Download and cache the speaker CA before the TLS handshake so the
+    /// URLSession challenge path does not have to block on HTTP.
+    func prepare(host: String) async {
+        guard Self.isSpeakerHost(host) else { return }
+        if pinnedCA(for: Self.pinKey(host: host, port: 443)) != nil { return }
+        _ = await fetchCAAsync(host: host)
+    }
+
     // MARK: Challenge handling
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -77,6 +128,11 @@ final class SpeakerTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, 
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        handle(challenge, completionHandler)
+    }
+
+    func evaluate(_ challenge: URLAuthenticationChallenge,
+                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         handle(challenge, completionHandler)
     }
 
@@ -93,37 +149,50 @@ final class SpeakerTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, 
         }
         guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
               let leaf = chain.first else {
+            record(.untrusted, host: host)
             completion(.cancelAuthenticationChallenge, nil); return
         }
 
         let key = Self.pinKey(host: host, port: space.port)
         let pinned = pinnedCA(for: key)
         if let pinned, Self.verify(chain: chain, anchor: pinned) {
+            clearFailure(for: host)
             completion(.useCredential, URLCredential(trust: trust)); return
         }
 
         // No pin yet, or the pinned CA no longer verifies: ask the speaker for its CA.
-        guard let fetched = fetchCA(host: host), Self.isInvokeCA(fetched) else {
+        guard let fetched = fetchCA(host: host) else {
+            if lastFailure(for: host) != .unreachable {
+                record(.certificateUnavailable, host: host)
+            }
+            completion(.cancelAuthenticationChallenge, nil); return
+        }
+        guard Self.isInvokeCA(fetched) else {
+            record(.untrusted, host: host)
             completion(.cancelAuthenticationChallenge, nil); return
         }
         if let pinned {
-            // Accept a changed CA only if it signed the CA pinned earlier.
-            guard Self.der(pinned) != Self.der(fetched),
-                  Self.verify(chain: [pinned], anchor: fetched) else {
+            if Self.der(pinned) != Self.der(fetched), Self.verify(chain: chain, anchor: fetched) {
+                record(.certificateChanged, host: host)
                 completion(.cancelAuthenticationChallenge, nil); return
             }
+            record(.untrusted, host: host)
+            completion(.cancelAuthenticationChallenge, nil); return
         }
         guard Self.verify(chain: chain, anchor: fetched) else {
             // Fallback identities (build pair or throwaway) are self-signed and
             // not issued by the CA. Accept one only if it is self-signed, and
             // never store it as the pinned CA.
-            if pinned == nil, chain.count == 1, Self.isSelfSigned(leaf),
+            if chain.count == 1, Self.isSelfSigned(leaf),
                Self.verify(chain: [leaf], anchor: leaf) {
+                clearFailure(for: host)
                 completion(.useCredential, URLCredential(trust: trust)); return
             }
+            record(.untrusted, host: host)
             completion(.cancelAuthenticationChallenge, nil); return
         }
         store(ca: fetched, for: key)
+        clearFailure(for: host)
         completion(.useCredential, URLCredential(trust: trust))
     }
 
@@ -190,30 +259,57 @@ final class SpeakerTrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, 
         UserDefaults.standard.set(pins, forKey: defaultsKey)
     }
 
+    private func record(_ failure: TrustFailure, host: String) {
+        lock.lock(); defer { lock.unlock() }
+        failures[host.lowercased()] = failure
+    }
+
     /// Downloads http://<host>/ca.crt. Plain HTTP is fine here: the CA
     /// certificate is public, and it is only relied on if it actually signs
     /// the certificate presented on the TLS connection.
     private func fetchCA(host: String) -> SecCertificate? {
         fetchLock.lock(); defer { fetchLock.unlock() }
+        guard let url = Self.caURL(host: host) else { return nil }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        let done = DispatchSemaphore(value: 0)
+        var result: Data?
+        var unreachable = false
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 8
+        let plain = URLSession(configuration: config, delegate: nil, delegateQueue: OperationQueue())
+        plain.dataTask(with: request) { data, response, error in
+            if (response as? HTTPURLResponse)?.statusCode == 200 { result = data }
+            if let error = error as? URLError,
+               [.timedOut, .cannotConnectToHost, .cannotFindHost, .networkConnectionLost,
+                .notConnectedToInternet, .dnsLookupFailed, .internationalRoamingOff].contains(error.code) {
+                unreachable = true
+            }
+            done.signal()
+        }.resume()
+        let waited = done.wait(timeout: .now() + 8)
+        plain.finishTasksAndInvalidate()
+        if waited == .timedOut || unreachable {
+            record(.unreachable, host: host)
+            return nil
+        }
+        guard let result else { return nil }
+        return Self.certificate(fromPEM: result)
+    }
+
+    private func fetchCAAsync(host: String) async -> SecCertificate? {
+        await withCheckedContinuation { continuation in
+            fetchQueue.async {
+                continuation.resume(returning: self.fetchCA(host: host))
+            }
+        }
+    }
+
+    static func caURL(host: String) -> URL? {
         var parts = URLComponents()
         parts.scheme = "http"
         parts.host = host.contains(":") && !host.hasPrefix("[") ? "[" + host + "]" : host
         parts.path = "/ca.crt"
-        guard let url = parts.url else { return nil }
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
-        let done = DispatchSemaphore(value: 0)
-        var result: Data?
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 8
-        let plain = URLSession(configuration: config)
-        plain.dataTask(with: request) { data, response, _ in
-            if (response as? HTTPURLResponse)?.statusCode == 200 { result = data }
-            done.signal()
-        }.resume()
-        _ = done.wait(timeout: .now() + 10)
-        plain.finishTasksAndInvalidate()
-        guard let result else { return nil }
-        return Self.certificate(fromPEM: result)
+        return parts.url
     }
 }
