@@ -22,7 +22,7 @@ else
   RUN_LINUX = bash -lc "cd '$(CURDIR)' && $(1)"
 endif
 
-.PHONY: help test lint lint-app tls firmware wasm encore app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
+.PHONY: help test test-bridge lint lint-app tls firmware wasm encore app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
 
 # Default target — show usage
 .DEFAULT_GOAL := help
@@ -47,6 +47,7 @@ help:
 	@echo "  make tls              Create the TLS fallback pair in build/tls/"
 	@echo "  make wasm             Build WASM web dashboard only"
 	@echo "  make test             Run Rust tests"
+	@echo "  make test-bridge      Run Python voice-bridge tests"
 	@echo "  make lint             rustfmt --check + clippy gate"
 	@echo "  make lint             Run clippy (deny warnings)"
 	@echo "  make lint-app         Clippy gate for the desktop app"
@@ -67,6 +68,10 @@ help:
 
 test:
 	cd encore && cargo test --workspace --exclude encore-app
+
+# Python voice-bridge suite. Kept off `make test` so the Rust CI runner does
+# not need pytest. The Voice bridge tests job installs pytest and runs this.
+test-bridge:
 	cd cortana/bridge && python3 -m pytest test_bridge_stability.py test_timers.py test_quick.py test_sound.py
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred

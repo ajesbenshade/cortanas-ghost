@@ -33,7 +33,7 @@ page now asks before Group Mode is turned on.
 Do not flash speakers, reboot them, change DNS/Cloudflare/UniFi, or deploy to
 `nasa` from this change alone. Review, then:
 
-1. **Speakers.** Flash or OTA only after `make test` and `make lint` are green
+1. **Speakers.** Flash or OTA only after `make test`, `make test-bridge`, and `make lint` are green
    on the merged commit. Confirm each speaker still has `[group] enabled = false`.
    After the new firmware is running, re-download `/ca.crt` only if the CA was
    replaced (the log line says so). A server-certificate refresh does not need a
