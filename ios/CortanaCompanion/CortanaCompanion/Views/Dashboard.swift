@@ -1,47 +1,108 @@
 import SwiftUI
 import WebKit
 
+@MainActor
+final class DashboardBrowser: ObservableObject {
+    @Published var canGoBack = false
+    weak var webView: WKWebView?
+
+    func attach(_ webView: WKWebView) {
+        self.webView = webView
+    }
+
+    func goBack() {
+        webView?.goBack()
+        canGoBack = webView?.canGoBack ?? false
+    }
+
+    func reload() {
+        webView?.reload()
+    }
+
+    func sync() {
+        canGoBack = webView?.canGoBack ?? false
+    }
+}
+
 struct Dashboard: View, Identifiable {
     let url: URL
     var id: URL { url }
+    @Environment(\.dismiss) private var dismiss
     @State private var failed = false
+    @StateObject private var browser = DashboardBrowser()
+
+    private var title: String {
+        SpeakerAddress.host(of: url) ?? "Web Dashboard"
+    }
 
     var body: some View {
-        TrustedDashboard(url: url, failed: $failed)
-            .ignoresSafeArea()
-            .overlay(alignment: .bottom) {
-                if failed {
-                    Text("Could not load the speaker dashboard. Native Speaker Controls still work over the pinned certificate.")
-                        .font(.footnote).padding().panel().padding()
+        NavigationStack {
+            TrustedDashboard(url: url, failed: $failed, browser: browser)
+                .overlay(alignment: .bottom) {
+                    if failed {
+                        Text("Could not load the speaker dashboard. Native Speaker Controls still work over the pinned certificate.")
+                            .font(.footnote).padding().panel().padding()
+                    }
                 }
-            }
+                .background(Color.ink)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button { browser.goBack() } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .disabled(!browser.canGoBack)
+                        .accessibilityLabel("Back")
+                        Button { browser.reload() } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel("Reload")
+                    }
+                }
+        }
     }
 }
 
 struct TrustedDashboard: UIViewRepresentable {
     let url: URL
     @Binding var failed: Bool
+    @ObservedObject var browser: DashboardBrowser
 
-    func makeCoordinator() -> Coordinator { Coordinator(failed: $failed) }
+    func makeCoordinator() -> Coordinator { Coordinator(failed: $failed, browser: browser) }
 
     func makeUIView(context: Context) -> WKWebView {
         let view = WKWebView()
         view.navigationDelegate = context.coordinator
         view.backgroundColor = .black
+        browser.attach(view)
         Task {
             if let host = SpeakerAddress.host(of: url) {
                 await SpeakerTrust.shared.prepare(host: host)
             }
-            await MainActor.run { view.load(URLRequest(url: url, timeoutInterval: 12)) }
+            await MainActor.run {
+                view.load(URLRequest(url: url, timeoutInterval: 12))
+                browser.sync()
+            }
         }
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    func updateUIView(_ view: WKWebView, context: Context) {
+        context.coordinator.browser = browser
+        browser.attach(view)
+    }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var failed: Binding<Bool>
-        init(failed: Binding<Bool>) { self.failed = failed }
+        var browser: DashboardBrowser
+        init(failed: Binding<Bool>, browser: DashboardBrowser) {
+            self.failed = failed
+            self.browser = browser
+        }
 
         func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
                      completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -50,14 +111,17 @@ struct TrustedDashboard: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             failed.wrappedValue = true
+            Task { @MainActor in browser.sync() }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             failed.wrappedValue = true
+            Task { @MainActor in browser.sync() }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             failed.wrappedValue = false
+            Task { @MainActor in browser.sync() }
         }
     }
 }

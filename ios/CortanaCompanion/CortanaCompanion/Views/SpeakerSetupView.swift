@@ -51,7 +51,7 @@ struct SpeakerSetupView: View {
             .onAppear { rememberSpeaker() }
             .sheet(item: $choice) { ConnectSheet(choice: $0, store: store) }
             .sheet(isPresented: $help) { HotspotHelp() }
-            .fullScreenCover(item: $dashboard) { $0.ignoresSafeArea() }
+            .fullScreenCover(item: $dashboard) { $0 }
             .confirmationDialog("Remove \(removing?.ssid ?? "") from Keychain?",
                 isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                 titleVisibility: .visible, presenting: removing) { preset in
