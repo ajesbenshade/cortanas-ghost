@@ -27,6 +27,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  bridge-tests:
+    name: Bridge tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Full requirements.txt pulls STT/TTS/audio stacks the unit tests never
+      # import. Install only the packages those tests actually load.
+      - name: Install bridge test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-asyncio fastapi httpx python-multipart \
+            websockets pyjwt cryptography numpy pydantic
+
+      - name: Run voice-bridge unit tests
+        working-directory: cortana/bridge
+        run: |
+          python -m pytest test_household.py test_quick.py test_sound.py test_timers.py -q --tb=short
+          python test_music.py
+
+  qa-verify-tests:
+    name: QA verify tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install QA test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest cryptography
+
+      - name: Run QA verifier unit tests
+        run: python -m pytest scripts/test_qa_verify.py -q --tb=short
+
   test:
     name: Test
     runs-on: ubuntu-latest
