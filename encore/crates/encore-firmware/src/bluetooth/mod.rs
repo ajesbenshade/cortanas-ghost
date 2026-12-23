@@ -14,6 +14,7 @@ mod avrcp;
 mod ble_scan;
 mod ble_service;
 mod ble_transport;
+mod drop;
 mod l2cap;
 mod mgmt;
 #[cfg(target_os = "linux")]
@@ -49,6 +50,21 @@ const WIFI_MAC_PATH: &str = "/sys/class/net/wlan0/address";
 const BT_LAST_PATH: &str = "/lsync/encore/bt_last";
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+static BT_SNAPSHOT: std::sync::Mutex<Option<encore_common::protocol::BtStatus>> =
+    std::sync::Mutex::new(None);
+
+/// Latest Bluetooth status for `GET /api/status`.
+pub fn snapshot() -> Option<encore_common::protocol::BtStatus> {
+    BT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn publish_snapshot(bt: &BluetoothSubsystem) {
+    bt.broadcast_bt_status();
+}
 
 /// Persist the address of the source we just connected to (atomic write).
 #[cfg(target_os = "linux")]
@@ -136,9 +152,13 @@ pub struct BluetoothSubsystem {
     /// Persisted MAC -> friendly-name map, so the paired list shows readable
     /// names across reboots (link keys store only the address).
     paired_names: std::collections::HashMap<String, String>,
-    /// Remaining boot-time auto-reconnect attempts (the source may not be ready
-    /// the instant we boot). Counts down on the poll ticker, zeroed on connect.
+    /// Remaining auto-reconnect attempts (boot window, or after an unexpected
+    /// drop). Counts down on the poll ticker, zeroed on connect.
     auto_reconnect_retries: u8,
+    /// Address to page while `auto_reconnect_retries > 0`.
+    reconnect_addr: Option<String>,
+    /// Last disconnect we already handled, for debounce.
+    last_disconnect: Option<(std::time::Instant, String)>,
     /// Friendly name (or address) of the source being auto-reconnected, for the
     /// dashboard "Reconnecting to X…" hint. Only surfaced while
     /// `auto_reconnect_retries > 0` and nothing is connected.
@@ -192,6 +212,8 @@ impl BluetoothSubsystem {
             paired: Vec::new(),
             paired_names: load_paired_names(),
             auto_reconnect_retries: 0,
+            reconnect_addr: None,
+            last_disconnect: None,
             reconnect_name: None,
             mesh_name: None,
             mesh_discoverable_allowed: true,
@@ -266,11 +288,11 @@ impl BluetoothSubsystem {
         // has connected. Derived from the retry budget so the four sites that
         // zero it (connect, cancel paths, natural exhaustion) all end the hint
         // without needing to clear reconnect_name.
-        let reconnecting = if self.auto_reconnect_retries > 0 && connected.is_none() {
-            self.reconnect_name.clone()
-        } else {
-            None
-        };
+        let reconnecting = drop::reconnecting_label(
+            self.auto_reconnect_retries,
+            connected.is_some(),
+            self.reconnect_name.as_deref(),
+        );
         // Buffered audio depth = how far this speaker is behind the live
         // stream; the latency servo holds it at its target while streaming.
         let latency_ms = if self.playing {
@@ -289,11 +311,12 @@ impl BluetoothSubsystem {
             latency_ms,
         };
         if let Some(ref tx) = self.ws_tx {
-            let msg = encore_common::protocol::ServerMsg::BluetoothStatus(status);
+            let msg = encore_common::protocol::ServerMsg::BluetoothStatus(status.clone());
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
             }
         }
+        *BT_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
     }
 
     /// Mirror the bonded-device list out of the mgmt socket so dashboard status
@@ -340,6 +363,68 @@ impl BluetoothSubsystem {
         self.paired_names.insert(addr.to_string(), name.to_string());
         save_paired_names(&self.paired_names);
         true
+    }
+
+    fn begin_reconnect(&mut self, addr: &str, retries: u8) {
+        self.auto_reconnect_retries = retries;
+        self.reconnect_addr = Some(addr.to_string());
+        self.reconnect_name = Some(
+            self.paired
+                .iter()
+                .find(|p| p.addr == addr)
+                .map(|p| p.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| addr.to_string()),
+        );
+    }
+
+    /// Shared teardown for AVDTP and management disconnects. Clears the mixer
+    /// so a drop cannot leave Bluetooth audio wedged, debounces duplicate
+    /// events, and pages a bonded source so playback can resume.
+    async fn handle_drop(&mut self, mgmt: &mgmt::MgmtSocket, addr: Option<&str>) {
+        let now = std::time::Instant::now();
+        if let Some(addr) = addr {
+            if drop::duplicate_disconnect(
+                self.last_disconnect
+                    .as_ref()
+                    .map(|(at, prev)| (*at, prev.as_str())),
+                now,
+                addr,
+            ) {
+                return;
+            }
+            self.last_disconnect = Some((now, addr.to_string()));
+        }
+
+        self.slot.set_active(false);
+        self.slot.clear();
+        self.cur_codec = None;
+        self.playing = false;
+        if let Some(ref tx) = self.group_cmd_tx {
+            let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped {
+                source: "bluetooth".into(),
+            });
+        }
+
+        let was_connected = matches!(self.state, BtState::Connected { .. });
+        if let Some(addr) = addr {
+            if was_connected || self.reconnect_addr.is_none() {
+                self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceDisconnected {
+                    addr: addr.to_string(),
+                });
+            }
+        }
+        self.state = BtState::Discoverable;
+        self.apply_discoverable(mgmt).await;
+
+        if let Some(addr) = addr {
+            let bonded: Vec<String> = self.paired.iter().map(|p| p.addr.clone()).collect();
+            if drop::should_page_after_drop(addr, &bonded) {
+                self.begin_reconnect(addr, drop::RECONNECT_RETRIES);
+            }
+        }
+        self.broadcast_bt_status();
+        publish_snapshot(self);
     }
 
     /// Apply the effective BT name — the mesh group name when set, else our own
@@ -520,17 +605,7 @@ impl Subsystem for BluetoothSubsystem {
             let auto_reconnect_addr =
                 load_last_device().filter(|a| self.paired.iter().any(|p| p.addr == *a));
             if let Some(ref addr) = auto_reconnect_addr {
-                self.auto_reconnect_retries = 3;
-                // Resolve a readable label now (paired is already populated —
-                // the addr was just filtered against it); fall back to the MAC.
-                self.reconnect_name = Some(
-                    self.paired
-                        .iter()
-                        .find(|p| &p.addr == addr)
-                        .map(|p| p.name.clone())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| addr.clone()),
-                );
+                self.begin_reconnect(addr, 3);
             }
 
             let has_cmds = self.cmd_rx.is_some();
@@ -610,27 +685,12 @@ impl Subsystem for BluetoothSubsystem {
                                 }
                             }
                             avdtp::AvdtpEvent::Disconnected => {
-                                self.slot.set_active(false);
-                                self.slot.clear();
-                                self.cur_codec = None;
-                                self.playing = false;
-                                if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped { source: "bluetooth".into() });
-                                }
-                                if let BtState::Connected { address, .. } = &self.state {
-                                    let addr = address.clone();
-                                    info!("Bluetooth: DISCONNECTED (AVDTP)");
-                                    self.broadcast_bt_event(
-                                        encore_common::protocol::BtEvent::DeviceDisconnected { addr },
-                                    );
-                                    self.state = BtState::Discoverable;
-                                    // Re-advertise here too: an AVDTP teardown can be
-                                    // the only disconnect we see, and once state has
-                                    // left Connected the mgmt DeviceDisconnected arm
-                                    // skips its own set_discoverable(true).
-                                    self.apply_discoverable(&mgmt).await;
-                                }
-                                self.broadcast_bt_status();
+                                let addr = match &self.state {
+                                    BtState::Connected { address, .. } => Some(address.clone()),
+                                    _ => self.reconnect_addr.clone(),
+                                };
+                                info!("Bluetooth: DISCONNECTED (AVDTP)");
+                                self.handle_drop(&mgmt, addr.as_deref()).await;
                             }
                         }
                     }
@@ -783,7 +843,7 @@ impl Subsystem for BluetoothSubsystem {
                             && self.cur_codec.is_none()
                             && !self.playing
                         {
-                            if let Some(ref addr) = auto_reconnect_addr {
+                            if let Some(addr) = self.reconnect_addr.clone() {
                                 info!(
                                     "Bluetooth: auto-reconnect attempt ({} left) -> {}",
                                     self.auto_reconnect_retries, addr
@@ -795,7 +855,11 @@ impl Subsystem for BluetoothSubsystem {
                                 )
                                 .await;
                             }
-                            self.auto_reconnect_retries -= 1;
+                            self.auto_reconnect_retries =
+                                self.auto_reconnect_retries.saturating_sub(1);
+                            if self.auto_reconnect_retries == 0 {
+                                self.reconnect_addr = None;
+                            }
                         }
                     }
 
@@ -854,8 +918,9 @@ impl BluetoothSubsystem {
                     self.refresh_paired(mgmt);
                 }
                 save_last_device(&addr_str);
-                // Connected — stop any pending boot auto-reconnect retries.
+                // Connected — stop any pending auto-reconnect retries.
                 self.auto_reconnect_retries = 0;
+                self.reconnect_addr = None;
                 // Hide from new-device scans while in use (paired devices can
                 // still reconnect — connectable stays on).
                 mgmt.set_discoverable(false).await;
@@ -867,19 +932,8 @@ impl BluetoothSubsystem {
             }
             mgmt::MgmtEvent::DeviceDisconnected { addr, addr_type: 0 } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
-                if let BtState::Connected { .. } = &self.state {
-                    info!("Bluetooth: DISCONNECTED: {}", addr_str);
-                    self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceDisconnected {
-                        addr: addr_str,
-                    });
-                    self.state = BtState::Discoverable;
-                    self.cur_codec = None;
-                    self.playing = false;
-                    // Advertise again now that we're free (unless a meshed
-                    // non-coordinator, which stays hidden).
-                    self.apply_discoverable(mgmt).await;
-                    self.broadcast_bt_status();
-                }
+                info!("Bluetooth: DISCONNECTED: {}", addr_str);
+                self.handle_drop(mgmt, Some(&addr_str)).await;
             }
             mgmt::MgmtEvent::DeviceConnected { .. }
             | mgmt::MgmtEvent::DeviceDisconnected { .. } => {}

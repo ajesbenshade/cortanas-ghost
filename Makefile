@@ -67,6 +67,7 @@ help:
 
 test:
 	cd encore && cargo test --workspace --exclude encore-app
+	cd cortana/bridge && python3 -m pytest test_bridge_stability.py test_timers.py test_quick.py test_sound.py
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred
 # refactors, not bugs. encore-app is excluded (Tauri needs system GTK/webkit). encore-wasm

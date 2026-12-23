@@ -1724,31 +1724,23 @@ canvas {
 .stage-strip {
     margin-top: var(--space-4);
 }
-/* Master quick-chip — the everyday "make it louder" without leaving the Stage. */
-.stage-master-chip {
-    display: inline-flex;
+/* Master volume row — Mute / − / slider / + on the Stage strip. */
+.stage-master-row {
+    display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     margin: var(--space-1) 0 var(--space-4);
-    padding: 8px 14px;
-    min-height: 40px;
-    border-radius: var(--radius-chip);
-    border: 1px solid var(--border-strong);
-    background: var(--surface-2);
-    color: var(--text);
+}
+.stage-master-row input[type="range"] {
+    flex: 1;
+    min-width: 80px;
+}
+.stage-master-label {
+    min-width: 6.5rem;
     font-size: 13px;
-    font-weight: 500;
     font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    transition: color .15s, background .15s, border-color .15s;
-    -webkit-tap-highlight-color: transparent;
+    color: var(--text-secondary);
 }
-.stage-master-chip:hover {
-    color: var(--accent);
-    border-color: var(--accent);
-    background: var(--surface-hover);
-}
-.stage-master-chip:active { transform: scale(0.97); }
 
 /* ── Inline help marker ── */
 .hint {

@@ -610,6 +610,12 @@ async def airplay_now() -> dict:
 # it up to date (POST /api/music/status) and carries out its transport buttons
 # (GET /api/music/command, a long poll). Firmware without it just answers 404.
 
+def speaker_tls_verify():
+    """Trust the speaker CA when it has been installed; otherwise skip verify."""
+    ca = Path.home() / "invoke-bridge" / "speaker-ca.crt"
+    return str(ca) if ca.is_file() else False
+
+
 def _speaker() -> str:
     # Prefer the address the voice link is actually connected to (written by
     # satellite.py), which may be the LAN or the VPN address.

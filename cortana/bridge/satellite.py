@@ -129,10 +129,16 @@ async def recv(reader: asyncio.StreamReader) -> tuple[str, dict, bytes]:
     line = await reader.readline()
     if not line:
         raise ConnectionError("speaker closed the connection")
-    header = json.loads(line)
+    try:
+        header = json.loads(line)
+    except json.JSONDecodeError as e:
+        raise ConnectionError(f"bad Wyoming header: {e}") from e
     data = header.get("data") or {}
     if header.get("data_length"):
-        data = json.loads(await reader.readexactly(header["data_length"]))
+        try:
+            data = json.loads(await reader.readexactly(header["data_length"]))
+        except json.JSONDecodeError as e:
+            raise ConnectionError(f"bad Wyoming payload: {e}") from e
     payload = b""
     if header.get("payload_length"):
         payload = await reader.readexactly(header["payload_length"])
@@ -157,6 +163,10 @@ async def is_speaker(host: str, timeout: float) -> bool:
         return False
     finally:
         writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
 
 
 def split_hosts(value: str) -> list[str]:
@@ -259,7 +269,7 @@ async def ring_listening() -> None:
 async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     import socket
     host = await find_speaker()
-    reader, writer = await asyncio.open_connection(host, Cfg.port)
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, Cfg.port), 5)
     if Cfg.speaker == "auto":
         try:
             with open(LAST_SEEN, "w") as f:
@@ -780,7 +790,7 @@ async def main() -> None:
                 print(f"Connected to speaker at {Cfg.found}:{Cfg.port}")
                 waiting = False
                 await Link(reader, writer, http).run()
-            except (OSError, ConnectionError, asyncio.IncompleteReadError) as e:
+            except (OSError, ConnectionError, asyncio.IncompleteReadError, TimeoutError) as e:
                 if not waiting:   # say it once, then keep looking quietly
                     print(f"Speaker link lost ({e}); searching for the speaker...")
                     waiting = True
@@ -790,6 +800,10 @@ async def main() -> None:
                 # a connection left open, so a new one would hear nothing.
                 if writer is not None:
                     writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
 
 
 if __name__ == "__main__":

@@ -85,7 +85,7 @@ persistent_keepalive = 25
 # address = "10.0.0.2/24"
 # peer_public_key = "base64..."
 # peer_preshared_key = "base64..."
-# peer_endpoint = "vpn.example.com:51820"
+# peer_endpoint = "cortana.esbenshade.online:51821"
 # peer_allowed_ips = "0.0.0.0/0"
 
 [group]
@@ -315,7 +315,7 @@ WireGuard VPN via userspace boringtun (TUN interface).
 | `address`              | string or null | *unset* | Tunnel interface address in CIDR notation (e.g. `"10.0.0.2/24"`). |
 | `peer_public_key`      | string or null | *unset* | Peer's public key (base64). |
 | `peer_preshared_key`   | string or null | *unset* | Optional pre-shared key for additional security (base64). |
-| `peer_endpoint`        | string or null | *unset* | Peer endpoint as `"host:port"` (e.g. `"vpn.example.com:51820"`). |
+| `peer_endpoint`        | string or null | *unset* | Peer endpoint as `"host:port"` (portable path: `"cortana.esbenshade.online:51821"`). |
 | `peer_allowed_ips`     | string or null | *unset* | Allowed IPs for the tunnel (e.g. `"0.0.0.0/0"` for full tunnel, `"10.0.0.0/24"` for split). |
 | `persistent_keepalive` | u16            | `25`    | Keepalive interval in seconds. `0` = disabled. |
 

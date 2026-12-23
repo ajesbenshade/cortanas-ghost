@@ -28,7 +28,7 @@ const TOP: &[Link] = &[
         seg: "integrations",
         label: "Integrations",
         desc: "Home Assistant and voice",
-        experimental: true,
+        experimental: false,
     },
     Link {
         seg: "system",
@@ -273,38 +273,76 @@ fn pairing(container: &web_sys::Element) {
     if !dom::api_origin().starts_with("https://") {
         return;
     }
+    let paired = dom::admin_token_value().is_some();
     let panel = dom::el("div", "card settings-body", None);
+    panel.set_id("speaker-access");
     dom::set_style(&panel, "margin-top", "16px");
+    let title_row = dom::el("div", "flex items-center gap-8", None);
     dom::append(
-        &panel,
+        &title_row,
         &dom::el("div", "card-title", Some("Speaker access")),
     );
-    let label = dom::el("p", "text-muted", Some("Use the administrator token from your speaker’s USB setup. Only pair on a trusted HTTPS connection."));
+    let badge = dom::el(
+        "span",
+        if paired {
+            "badge badge-green"
+        } else {
+            "badge badge-muted"
+        },
+        Some(if paired { "Paired" } else { "Not paired" }),
+    );
+    badge.set_id("access-badge");
+    dom::append(&title_row, &badge);
+    dom::append(&panel, &title_row);
+    let label = dom::el(
+        "p",
+        "text-muted",
+        Some(if paired {
+            "This browser is paired with the speaker."
+        } else {
+            "Use the administrator token from your speaker’s USB setup. Only pair on a trusted HTTPS connection."
+        }),
+    );
     label.set_id("access-feedback");
     dom::append(&panel, &label);
-    let input = dom::create_el("input");
-    dom::set_attr(&input, "type", "password");
-    dom::set_attr(&input, "placeholder", "Administrator token");
-    dom::set_attr(&input, "aria-label", "Administrator token");
-    dom::set_style(&input, "width", "100%");
-    dom::set_style(&input, "margin", "12px 0");
-    dom::append(&panel, &input);
-    let btn = dom::el("button", "btn btn-primary", Some("Pair browser"));
-    dom::on_click(&btn, move || {
-        let field = input.unchecked_ref::<web_sys::HtmlInputElement>();
-        let token = field.value();
-        if !token.trim().is_empty() {
-            dom::set_text(&label, "Checking access…");
-            dom::save_admin_token(token.trim());
-            field.set_value("");
-        }
-    });
-    dom::append(&panel, &btn);
-    let forget = dom::el("button", "btn", Some("Forget access"));
-    dom::on_click(&forget, || {
-        dom::forget_admin_token();
-        dom::window().location().reload().ok();
-    });
-    dom::append(&panel, &forget);
+    if !paired {
+        let input = dom::create_el("input");
+        input.set_id("access-token");
+        dom::set_attr(&input, "type", "password");
+        dom::set_attr(&input, "placeholder", "Administrator token");
+        dom::set_attr(&input, "aria-label", "Administrator token");
+        dom::set_style(&input, "width", "100%");
+        dom::set_style(&input, "margin", "12px 0");
+        dom::append(&panel, &input);
+        let btn = dom::el("button", "btn btn-primary", Some("Pair browser"));
+        let input_for_click = input.clone();
+        let label_for_click = label.clone();
+        dom::on_click(&btn, move || {
+            let field = input_for_click.unchecked_ref::<web_sys::HtmlInputElement>();
+            let token = field.value();
+            if !token.trim().is_empty() {
+                dom::set_text(&label_for_click, "Checking access…");
+                dom::save_admin_token(token.trim());
+                field.set_value("");
+                dom::window().location().reload().ok();
+            }
+        });
+        dom::append(&panel, &btn);
+    } else {
+        let forget = dom::el("button", "btn", Some("Forget access"));
+        forget.set_id("access-forget");
+        dom::on_click(&forget, || {
+            crate::components::modal::Modal::confirm(
+                "Forget this browser's speaker access? You will need the administrator token to pair again.",
+                "Forget access",
+                || {
+                    dom::forget_admin_token();
+                    dom::window().location().reload().ok();
+                },
+                || {},
+            );
+        });
+        dom::append(&panel, &forget);
+    }
     dom::append(container, &panel);
 }

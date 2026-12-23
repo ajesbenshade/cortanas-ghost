@@ -25,8 +25,22 @@ pub fn render(container: &web_sys::Element) {
     dom::append(container, &section_header("This speaker"));
     let status_card = dom::create_div();
     dom::set_class(&status_card, "card");
+    let title_row = dom::el("div", "flex items-center gap-8", None);
     let title = dom::el("div", "card-title", Some("This Speaker"));
-    dom::append(&status_card, &title);
+    let standalone = crate::state::with(|s| !s.group_status.as_ref().is_some_and(|g| g.enabled));
+    let pill = dom::el(
+        "span",
+        if standalone {
+            "badge badge-muted"
+        } else {
+            "badge badge-blue"
+        },
+        Some(if standalone { "Standalone" } else { "Grouped" }),
+    );
+    pill.set_id("speaker-mode-pill");
+    dom::append(&title_row, &title);
+    dom::append(&title_row, &pill);
+    dom::append(&status_card, &title_row);
 
     let status_body = dom::create_div();
     status_body.set_id("group-status");
@@ -45,7 +59,22 @@ pub fn render(container: &web_sys::Element) {
     // Enable toggle
     let enable_on = crate::state::with(|s| s.group_status.as_ref().is_some_and(|g| g.enabled));
     let enable_toggle = Toggle::create("group-enable", "Group Mode", enable_on, |on| {
-        crate::ws::send_msg(&ClientMsg::SetGroupEnabled(on));
+        if on {
+            crate::components::modal::Modal::confirm(
+                "Grouping syncs playback across speakers and overrides independent operation. Enable?",
+                "Enable",
+                || {
+                    crate::ws::send_msg(&ClientMsg::SetGroupEnabled(true));
+                },
+                || {
+                    if let Some(el) = crate::dom::get_el("group-enable") {
+                        crate::dom::toggle_set(&el, false);
+                    }
+                },
+            );
+        } else {
+            crate::ws::send_msg(&ClientMsg::SetGroupEnabled(false));
+        }
     });
     dom::set_class(&enable_toggle, "toggle-wrap mb-12");
     dom::append(&ctrl_card, &enable_toggle);
@@ -216,6 +245,15 @@ pub fn update() {
             // ── Update enable toggle ──
             if let Some(el) = dom::get_el("group-enable") {
                 dom::toggle_set(&el, status.enabled);
+            }
+            if let Some(pill) = dom::get_el("speaker-mode-pill") {
+                if status.enabled {
+                    dom::set_class(&pill, "badge badge-blue");
+                    pill.set_text_content(Some("Grouped"));
+                } else {
+                    dom::set_class(&pill, "badge badge-muted");
+                    pill.set_text_content(Some("Standalone"));
+                }
             }
 
             // Update party mode toggle

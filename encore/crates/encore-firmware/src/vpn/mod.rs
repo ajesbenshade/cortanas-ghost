@@ -8,6 +8,8 @@
 //! The kernel is 3.8.13 with no WireGuard module, but CONFIG_TUN=y and
 //! `/dev/net/tun` is created at boot by mount_partition.sh.
 
+mod roam;
+
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -367,12 +369,73 @@ fn cleanup_tun() {
         .status();
 }
 
-/// One DNS lookup of the peer endpoint (first resolved address).
+/// One DNS lookup of the peer endpoint, preferring IPv4.
 async fn lookup_endpoint(endpoint_str: &str) -> Option<std::net::SocketAddr> {
     match tokio::net::lookup_host(endpoint_str).await {
-        Ok(mut addrs) => addrs.next(),
+        Ok(addrs) => roam::prefer_ipv4(addrs),
         Err(_) => None,
     }
+}
+
+/// Local IPv4 addresses, used to notice a Wi-Fi roam even when DNS is unchanged.
+fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    crate::web::tls::detect_local_ips()
+        .into_iter()
+        .filter_map(|ip| match ip {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Default IPv4 gateway and interface from `/proc/net/route`.
+fn default_gateway() -> Option<(std::net::Ipv4Addr, String)> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 || cols[1] != "00000000" {
+            continue;
+        }
+        let gw = u32::from_str_radix(cols[2], 16).ok()?;
+        let ip = std::net::Ipv4Addr::from(gw.to_le_bytes());
+        return Some((ip, cols[0].to_string()));
+    }
+    None
+}
+
+fn install_endpoint_host_route(endpoint: std::net::SocketAddr, allowed_ips: &str) {
+    if !roam::needs_endpoint_host_route(allowed_ips) {
+        return;
+    }
+    let cidr = roam::host_route_cidr(endpoint);
+    if let Some((gw, iface)) = default_gateway() {
+        let status = std::process::Command::new("/sbin/ip")
+            .args([
+                "route",
+                "replace",
+                &cidr,
+                "via",
+                &gw.to_string(),
+                "dev",
+                &iface,
+            ])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                info!("VPN: host route {cidr} via {gw} dev {iface}");
+            }
+            Ok(_) | Err(_) => warn!("VPN: could not install host route for {cidr}"),
+        }
+    } else {
+        warn!("VPN: no default gateway; full-tunnel host route skipped");
+    }
+}
+
+fn remove_endpoint_host_route(endpoint: std::net::SocketAddr) {
+    let cidr = roam::host_route_cidr(endpoint);
+    let _ = std::process::Command::new("/sbin/ip")
+        .args(["route", "del", &cidr])
+        .status();
 }
 
 /// Decode a base64 WireGuard key into a 32-byte array.
@@ -402,8 +465,8 @@ async fn resolve_endpoint(
             }
             _ = interval.tick() => {
                 match tokio::net::lookup_host(endpoint_str).await {
-                    Ok(mut addrs) => {
-                        if let Some(addr) = addrs.next() {
+                    Ok(addrs) => {
+                        if let Some(addr) = roam::prefer_ipv4(addrs) {
                             return Ok(addr);
                         }
                         warn!("VPN: DNS returned no addresses for {}", endpoint_str);
@@ -470,6 +533,7 @@ impl VpnSubsystem {
     ) -> Result<()> {
         // ── Configure TUN ──
         configure_tun(address, allowed_ips)?;
+        install_endpoint_host_route(endpoint, allowed_ips);
         info!("VPN: {} configured with address {}", TUN_NAME, address);
 
         // ── Bind UDP socket ──
@@ -478,7 +542,9 @@ impl VpnSubsystem {
         udp.connect(endpoint)?;
         let mut udp = tokio::net::UdpSocket::from_std(udp)?;
         let mut endpoint = endpoint;
-        let mut reresolve = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut local_addrs = local_ipv4s();
+        let mut send_failed = false;
+        let mut reresolve = tokio::time::interval(std::time::Duration::from_secs(15));
         reresolve.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         reresolve.tick().await; // first tick completes immediately
         info!("VPN: UDP socket bound, endpoint {}", endpoint);
@@ -512,20 +578,27 @@ impl VpnSubsystem {
 
         loop {
             tokio::select! {
-                // ── Periodic DNS re-check of the peer endpoint ──
+                // ── Periodic DNS / roam check ──
                 _ = reresolve.tick() => {
                     let mut endpoint_changed = false;
                     if let Some(new_ep) = lookup_endpoint(endpoint_str).await {
                         if new_ep != endpoint {
                             info!("VPN: endpoint {} moved {} -> {}", endpoint_str, endpoint, new_ep);
+                            remove_endpoint_host_route(endpoint);
                             endpoint = new_ep;
+                            install_endpoint_host_route(endpoint, allowed_ips);
                             endpoint_changed = true;
                         }
                     }
-                    // If the address changed, re-bind the UDP socket (a fresh
-                    // socket also picks up the current route after a Wi-Fi
-                    // switch) and re-handshake with the new address.
-                    if endpoint_changed {
+                    let now_local = local_ipv4s();
+                    let local_changed = roam::local_addrs_changed(&local_addrs, &now_local);
+                    if local_changed {
+                        info!("VPN: local addresses changed; rebinding UDP");
+                        local_addrs = now_local;
+                    }
+                    // Re-bind after a peer move, a Wi-Fi roam, or a failed send
+                    // so the socket picks up the current source address.
+                    if roam::should_rebind(endpoint_changed, local_changed, send_failed) {
                     match UdpSocket::bind("0.0.0.0:0").and_then(|s| {
                         s.set_nonblocking(true)?;
                         s.connect(endpoint)?;
@@ -533,6 +606,7 @@ impl VpnSubsystem {
                     }) {
                         Ok(new_udp) => {
                             udp = new_udp;
+                            send_failed = false;
                             let mut hb = vec![0u8; 148];
                             if let boringtun::noise::TunnResult::WriteToNetwork(data) =
                                 tunn.format_handshake_initiation(&mut hb, false)
@@ -548,6 +622,7 @@ impl VpnSubsystem {
                 // ── Shutdown signal ──
                 _ = ctx.shutdown.recv() => {
                     info!("VPN: shutdown signal received");
+                    remove_endpoint_host_route(endpoint);
                     break;
                 }
 
@@ -559,6 +634,7 @@ impl VpnSubsystem {
                             boringtun::noise::TunnResult::WriteToNetwork(data) => {
                                 if let Err(e) = udp.send(data).await {
                                     warn!("VPN: timer send failed: {}", e);
+                                    send_failed = true;
                                 }
                                 result = tunn.decapsulate(None, &[], &mut dst_buf);
                             }

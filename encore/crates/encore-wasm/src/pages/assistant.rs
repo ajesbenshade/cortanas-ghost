@@ -4,7 +4,13 @@ use crate::components::section_header;
 use crate::components::TextField;
 use crate::dom;
 use encore_common::protocol::ClientMsg;
+use std::cell::Cell;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+
+thread_local! {
+    static LAST_BRIDGE_FETCH_MS: Cell<f64> = const { Cell::new(0.0) };
+}
 
 pub fn render(container: &web_sys::Element) {
     // Request latest config
@@ -13,6 +19,30 @@ pub fn render(container: &web_sys::Element) {
     let cfg = crate::state::with(|s| s.config.clone().unwrap_or_default());
 
     dom::append(container, &section_header("Voice and home"));
+
+    // Live nasa / Wyoming voice-bridge connection, independent of the
+    // outbound Home Assistant client fields below.
+    let bridge = dom::create_div();
+    dom::set_class(&bridge, "card");
+    let bridge_title = dom::el("div", "card-title", Some("Voice bridge"));
+    dom::append(&bridge, &bridge_title);
+    let bridge_row = dom::el("div", "flex items-center gap-8", None);
+    let bridge_badge = dom::el("span", "badge badge-muted", Some("Checking…"));
+    bridge_badge.set_id("voice-bridge-badge");
+    let bridge_host = dom::el("span", "text-muted", Some(""));
+    bridge_host.set_id("voice-bridge-host");
+    dom::append(&bridge_row, &bridge_badge);
+    dom::append(&bridge_row, &bridge_host);
+    dom::append(&bridge, &bridge_row);
+    let bridge_note = dom::el(
+        "div",
+        "text-muted text-sm",
+        Some("Shows whether the nasa Cortana voice bridge is connected to this speaker."),
+    );
+    dom::set_style(&bridge_note, "margin-top", "8px");
+    dom::append(&bridge, &bridge_note);
+    dom::append(container, &bridge);
+    refresh_voice_bridge();
 
     // ── Wyoming Voice Satellite card ──
     let wy_card = dom::create_div();
@@ -119,7 +149,70 @@ pub fn render(container: &web_sys::Element) {
     dom::append(container, &ha_card);
 }
 
+fn refresh_voice_bridge() {
+    let now = js_sys::Date::now();
+    let due = LAST_BRIDGE_FETCH_MS.with(|last| {
+        if now - last.get() < 4000.0 {
+            false
+        } else {
+            last.set(now);
+            true
+        }
+    });
+    if !due {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async {
+        let origin = crate::dom::api_origin();
+        let url = format!("{origin}/api/status");
+        let window = crate::dom::window();
+        let Ok(resp_val) = JsFuture::from(window.fetch_with_str(&url)).await else {
+            set_bridge_status(false, None);
+            return;
+        };
+        let resp: web_sys::Response = resp_val.unchecked_into();
+        let Ok(promise) = resp.text() else {
+            set_bridge_status(false, None);
+            return;
+        };
+        let Ok(text_val) = JsFuture::from(promise).await else {
+            set_bridge_status(false, None);
+            return;
+        };
+        let Some(text) = text_val.as_string() else {
+            set_bridge_status(false, None);
+            return;
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let connected = parsed
+            .pointer("/voice_bridge/connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let client = parsed
+            .pointer("/voice_bridge/client")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        set_bridge_status(connected, client);
+    });
+}
+
+fn set_bridge_status(connected: bool, client: Option<String>) {
+    if let Some(badge) = crate::dom::get_el("voice-bridge-badge") {
+        if connected {
+            crate::dom::set_class(&badge, "badge badge-green");
+            badge.set_text_content(Some("Connected"));
+        } else {
+            crate::dom::set_class(&badge, "badge badge-muted");
+            badge.set_text_content(Some("Offline"));
+        }
+    }
+    if let Some(host) = crate::dom::get_el("voice-bridge-host") {
+        host.set_text_content(Some(client.as_deref().unwrap_or("")));
+    }
+}
+
 pub fn update() {
+    refresh_voice_bridge();
     crate::state::with(|s| {
         if let Some(ref cfg) = s.config {
             populate_field("ast-wy-host", cfg.wyoming_host.as_deref().unwrap_or(""));

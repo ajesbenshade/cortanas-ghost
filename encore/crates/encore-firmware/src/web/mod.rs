@@ -259,6 +259,8 @@ impl Subsystem for WebSubsystem {
 
         let mut app = Router::new()
             .route("/api/system", get(api::system_handler))
+            .route("/api/status", get(api::status_handler))
+            .route("/api/room", get(api::room_handler))
             .route(
                 "/api/config",
                 get(api::config_handler).post(api::config_save_handler),
@@ -534,23 +536,17 @@ impl SharedAcceptor {
     }
 }
 
-/// How often the certificate dates are checked once the clock has been set.
-const CERT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// How often certificates and local IP SANs are rechecked after startup.
+const CERT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Check the certificate dates again once NTP has set the clock, and then daily, and
-/// switch to a renewed certificate without restarting. The check at startup can only
-/// judge dates by the firmware's build time.
+/// Recheck certificate dates and local addresses, and switch to a renewed
+/// certificate without restarting. Runs every 30s so a DHCP or WireGuard
+/// address change is reflected in the server certificate SANs.
 async fn renew_certs_when_due(
     shared: SharedAcceptor,
     device_name: String,
     mut shutdown: broadcast::Receiver<()>,
 ) {
-    while !crate::network::ntp::is_time_synced() {
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-            _ = shutdown.recv() => return,
-        }
-    }
     loop {
         let name = device_name.clone();
         match tokio::task::spawn_blocking(move || tls::renew_certs(&name)).await {
