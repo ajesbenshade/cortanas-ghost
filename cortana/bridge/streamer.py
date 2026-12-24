@@ -124,12 +124,15 @@ class Streamer:
 
 
 def start_background(host_fn) -> threading.Thread | None:
-    """Start streaming in a daemon thread. Returns None if capture isn't possible."""
+    """Start streaming in a daemon thread. Capture failures retry instead of
+    disabling music for the rest of the process lifetime."""
     def guarded() -> None:
-        try:
-            Streamer(host_fn).run()
-        except Exception as e:
-            print(f"Music streaming disabled: {e}")
+        while True:
+            try:
+                Streamer(host_fn).run()
+            except Exception as e:
+                print(f"Music streaming paused: {e}; retrying")
+                time.sleep(3)
 
     t = threading.Thread(target=guarded, name="music-streamer", daemon=True)
     t.start()

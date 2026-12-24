@@ -146,7 +146,9 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 print(f"Copilot didn't start ({type(e).__name__}: {e}); will retry on first question")
     # Keep the speaker dashboard's Music card current (its certificate is self-signed).
-    speaker_http = httpx.AsyncClient(verify=False, timeout=httpx.Timeout(40, connect=3))
+    speaker_http = httpx.AsyncClient(
+        verify=music.speaker_tls_verify(), timeout=httpx.Timeout(40, connect=3)
+    )
     sync = [asyncio.create_task(music.speaker_sync(speaker_http)),
             asyncio.create_task(music.speaker_commands(speaker_http))]
     # Alarms and reminders; alarm greetings are written in Cortana's voice.
@@ -570,12 +572,18 @@ async def health():
             backends[url] = r.status_code == 200
         except Exception:
             backends[url] = False
-    return {
+    ready = "stt" in state and "tts" in state
+    body = {
         "stt": f"{settings.stt_model} on {state.get('stt_on', '?')}",
         "tts": settings.voice.stem,
         "llm": backends,
-        "ok": any(backends.values()),
+        "ok": ready and any(backends.values()),
+        "ready": ready,
     }
+    if not ready:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(body, status_code=503)
+    return body
 
 
 @app.post("/v1/ask", dependencies=[Depends(check_auth)])

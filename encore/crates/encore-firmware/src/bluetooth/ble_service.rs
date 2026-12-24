@@ -409,8 +409,15 @@ impl Service {
         let _ = set_value(&mut att, Characteristic::WifiScan, &self.scan);
         let _ = set_value(&mut att, Characteristic::ProvisionResult, &self.result);
         let mut status_at = Instant::now() + Duration::from_secs(1);
+        let mut last_rx = Instant::now();
         let mut packet = [0u8; 517];
         while !stop.load(Ordering::Relaxed) {
+            // A half-open ATT client after a Classic/BLE drop would otherwise
+            // hold the single listener and wedge provisioning.
+            if last_rx.elapsed() >= Duration::from_secs(180) {
+                tracing::info!("BLE: ATT client idle timeout");
+                break;
+            }
             let (scan_done, result_done) = self.poll_workers();
             if scan_done
                 && !publish(
@@ -482,6 +489,7 @@ impl Service {
             if len <= 0 || len as usize > packet.len() {
                 break;
             }
+            last_rx = Instant::now();
             if let Some(response) = att.handle_pdu(&packet[..len as usize]) {
                 if !send_packet(&fd, &response, stop) {
                     break;

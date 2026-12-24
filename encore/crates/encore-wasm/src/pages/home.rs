@@ -3,6 +3,17 @@
 
 use crate::dom;
 use encore_common::protocol::{BtAction, ClientMsg, LedAnimation};
+use std::cell::Cell;
+use wasm_bindgen::JsCast;
+
+const ICON_PREV: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5a1 1 0 0 0-2 0v13a1 1 0 0 0 2 0V13l9.4 5.6a1 1 0 0 0 1.6-.86V6.26a1 1 0 0 0-1.6-.86L7 11V5.5z"/></svg>"#;
+const ICON_NEXT: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17 5.5a1 1 0 0 1 2 0v13a1 1 0 0 1-2 0V13l-9.4 5.6A1 1 0 0 1 6 17.74V6.26a1 1 0 0 1 1.6-.86L17 11V5.5z"/></svg>"#;
+const ICON_PLAY: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.54.84l10.3-6.86a1 1 0 0 0 0-1.68L9.54 4.3A1 1 0 0 0 8 5.14z"/></svg>"#;
+const ICON_PAUSE: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4.5" width="4" height="15" rx="1"/><rect x="14" y="4.5" width="4" height="15" rx="1"/></svg>"#;
+
+thread_local! {
+    static LAST_UNMUTED: Cell<u8> = const { Cell::new(70) };
+}
 
 pub fn render(container: &web_sys::Element) {
     // Pull current BT status so the Stage BT card resolves immediately.
@@ -79,13 +90,23 @@ pub fn update() {
     crate::graphics::tuner::update();
     refresh_glance();
 
-    // Master quick-chip caption tracks live master volume.
-    if let Some(chip) = dom::get_el("stage-master-chip") {
-        let v = crate::state::with(|s| s.master_volume);
-        dom::set_text(&chip, &master_chip_label(v));
-        dom::set_attr(&chip, "aria-valuenow", &v.to_string());
-        dom::set_attr(&chip, "aria-valuetext", &format!("{v}%"));
+    refresh_master_row();
+}
+
+fn set_icon_if_changed(id: &str, svg: &str) {
+    if let Some(el) = dom::get_el(id) {
+        if el.inner_html() != svg {
+            el.set_inner_html(svg);
+        }
     }
+}
+
+fn transport_button(id: &str, class: &str, svg: &str, label: &str) -> web_sys::Element {
+    let btn = dom::el("button", class, None);
+    btn.set_id(id);
+    btn.set_inner_html(svg);
+    dom::set_attr(&btn, "aria-label", label);
+    btn
 }
 
 /// Build the Stage Bluetooth now-playing card (hidden until BT is active).
@@ -105,24 +126,22 @@ fn render_bt_nowplaying(container: &web_sys::Element) {
 
     crate::components::nowplaying::render(&card, "stage-bt");
 
-    let controls = dom::el("div", "", None);
-    dom::set_style(&controls, "margin-top", "12px");
-    dom::set_style(&controls, "display", "flex");
-    dom::set_style(&controls, "gap", "8px");
-    let prev = dom::el("button", "btn", Some("\u{23EE}"));
-    dom::set_attr(&prev, "aria-label", "Previous track");
+    let controls = dom::el("div", "sp-transport", None);
+    let prev = transport_button("stage-bt-prev", "sp-btn-skip", ICON_PREV, "Previous track");
     dom::on_click(&prev, || send_bt_transport("prev"));
     dom::append(&controls, &prev);
-    let pp = dom::el("button", "btn", Some("\u{25B6}"));
-    pp.set_id("stage-bt-playpause");
-    dom::set_attr(&pp, "aria-label", "Play or pause");
+    let pp = transport_button(
+        "stage-bt-playpause",
+        "sp-btn-play",
+        ICON_PLAY,
+        "Play or pause",
+    );
     dom::on_click(&pp, || {
         let playing = crate::state::with(|s| s.bt_status.as_ref().is_some_and(|st| st.playing));
         send_bt_transport(if playing { "pause" } else { "play" });
     });
     dom::append(&controls, &pp);
-    let next = dom::el("button", "btn", Some("\u{23ED}"));
-    dom::set_attr(&next, "aria-label", "Next track");
+    let next = transport_button("stage-bt-next", "sp-btn-skip", ICON_NEXT, "Next track");
     dom::on_click(&next, || send_bt_transport("next"));
     dom::append(&controls, &next);
     dom::append(&card, &controls);
@@ -166,10 +185,11 @@ fn update_bt_nowplaying(bt_active: bool) {
             dom::set_text(&el, &artist);
             dom::set_style(&el, "display", if artist.is_empty() { "none" } else { "" });
         }
-        if let Some(el) = dom::get_el("stage-bt-playpause") {
-            let playing = s.bt_status.as_ref().is_some_and(|st| st.playing);
-            dom::set_text(&el, if playing { "\u{23F8}" } else { "\u{25B6}" });
-        }
+        let playing = s.bt_status.as_ref().is_some_and(|st| st.playing);
+        set_icon_if_changed(
+            "stage-bt-playpause",
+            if playing { ICON_PAUSE } else { ICON_PLAY },
+        );
         crate::components::nowplaying::update("stage-bt", s.bt_playstatus.as_ref());
     });
 }
@@ -202,32 +222,39 @@ fn render_music_nowplaying(container: &web_sys::Element) {
     dom::append(&row, &text);
     dom::append(&card, &row);
 
-    let controls = dom::el("div", "music-np-controls", None);
-    for (glyph, label, id, action) in [
-        ("\u{23EE}", "Previous track", "stage-music-prev", "previous"),
-        ("\u{25B6}", "Play or pause", "stage-music-playpause", ""),
-        ("\u{23ED}", "Next track", "stage-music-next", "next"),
-    ] {
-        let btn = dom::el("button", "btn", Some(glyph));
-        btn.set_id(id);
-        dom::set_attr(&btn, "aria-label", label);
-        dom::on_click(&btn, move || {
-            let action = if action.is_empty() {
-                let playing = crate::state::with(|s| s.music.as_ref().is_some_and(|m| m.playing));
-                if playing {
-                    "pause"
-                } else {
-                    "play"
-                }
-            } else {
-                action
-            };
-            crate::ws::send_msg(&ClientMsg::MusicControl {
-                action: action.into(),
-            });
+    let controls = dom::el("div", "sp-transport music-np-controls", None);
+    let prev = transport_button(
+        "stage-music-prev",
+        "sp-btn-skip",
+        ICON_PREV,
+        "Previous track",
+    );
+    dom::on_click(&prev, || {
+        crate::ws::send_msg(&ClientMsg::MusicControl {
+            action: "previous".into(),
         });
-        dom::append(&controls, &btn);
-    }
+    });
+    dom::append(&controls, &prev);
+    let pp = transport_button(
+        "stage-music-playpause",
+        "sp-btn-play",
+        ICON_PLAY,
+        "Play or pause",
+    );
+    dom::on_click(&pp, || {
+        let playing = crate::state::with(|s| s.music.as_ref().is_some_and(|m| m.playing));
+        crate::ws::send_msg(&ClientMsg::MusicControl {
+            action: if playing { "pause" } else { "play" }.into(),
+        });
+    });
+    dom::append(&controls, &pp);
+    let next = transport_button("stage-music-next", "sp-btn-skip", ICON_NEXT, "Next track");
+    dom::on_click(&next, || {
+        crate::ws::send_msg(&ClientMsg::MusicControl {
+            action: "next".into(),
+        });
+    });
+    dom::append(&controls, &next);
     dom::append(&card, &controls);
     let hint = dom::el(
         "div",
@@ -300,9 +327,10 @@ fn update_music_nowplaying(active: bool) {
             dom::set_style(&img, "display", "");
         }
     }
-    if let Some(el) = dom::get_el("stage-music-playpause") {
-        dom::set_text(&el, if m.playing { "\u{23F8}" } else { "\u{25B6}" });
-    }
+    set_icon_if_changed(
+        "stage-music-playpause",
+        if m.playing { ICON_PAUSE } else { ICON_PLAY },
+    );
 }
 
 fn render_status_quick(container: &web_sys::Element) {
@@ -323,52 +351,66 @@ fn render_status_quick(container: &web_sys::Element) {
     dom::append(&glance, &status_link);
     dom::append(&card, &glance);
 
-    // Master quick-chip: the everyday "make it louder" without leaving Stage.
-    // Canonical master control still lives on Sound; this is the quick affordance.
+    // Inline master row: Mute / − / slider / +. Replaces the wrap-to-mute chip
+    // so a tap can turn volume down without cycling through 100%.
     let vol = crate::state::with(|s| s.master_volume);
-    let chip = dom::el("button", "stage-master-chip", Some(&master_chip_label(vol)));
-    chip.set_id("stage-master-chip");
-    dom::set_attr(&chip, "role", "slider");
-    dom::set_attr(&chip, "aria-label", "Master volume");
-    dom::set_attr(&chip, "aria-valuemin", "0");
-    dom::set_attr(&chip, "aria-valuemax", "100");
-    dom::set_attr(&chip, "aria-valuenow", &vol.to_string());
-    dom::set_attr(&chip, "aria-valuetext", &format!("{vol}%"));
-    dom::on_click(&chip, || {
+    if vol > 0 {
+        LAST_UNMUTED.with(|c| c.set(vol));
+    }
+    let row = dom::el("div", "stage-master-row", None);
+    row.set_id("stage-master-chip");
+    let mute = dom::el(
+        "button",
+        "btn btn-sm",
+        Some(if vol == 0 { "Unmute" } else { "Mute" }),
+    );
+    mute.set_id("stage-master-mute");
+    dom::set_attr(&mute, "aria-label", "Mute or unmute");
+    dom::on_click(&mute, || {
         let next = crate::state::with(|s| {
-            let v = s.master_volume;
-            if v >= 100 {
-                0
+            if s.master_volume == 0 {
+                LAST_UNMUTED.with(|c| c.get().max(10))
             } else {
-                (v / 10 + 1) * 10
+                LAST_UNMUTED.with(|c| c.set(s.master_volume));
+                0
             }
         });
-        crate::state::with_mut(|s| s.master_volume = next);
-        crate::ws::send_msg(&ClientMsg::SetMasterVolume(next));
-        if let Some(el) = dom::get_el("stage-master-chip") {
-            dom::set_text(&el, &master_chip_label(next));
-            dom::set_attr(&el, "aria-valuenow", &next.to_string());
-            dom::set_attr(&el, "aria-valuetext", &format!("{next}%"));
+        apply_master_volume(next);
+    });
+    let minus = dom::el("button", "btn btn-sm", Some("−"));
+    minus.set_id("stage-master-minus");
+    dom::set_attr(&minus, "aria-label", "Turn volume down");
+    dom::on_click(&minus, || {
+        let next = crate::state::with(|s| s.master_volume.saturating_sub(5));
+        apply_master_volume(next);
+    });
+    let slider = dom::create_el("input");
+    slider.set_id("stage-master-slider");
+    dom::set_attr(&slider, "type", "range");
+    dom::set_attr(&slider, "min", "0");
+    dom::set_attr(&slider, "max", "100");
+    dom::set_attr(&slider, "value", &vol.to_string());
+    dom::set_attr(&slider, "aria-label", "Master volume");
+    dom::on_input(&slider, |value| {
+        if let Ok(v) = value.parse::<u8>() {
+            apply_master_volume(v.min(100));
         }
     });
-    // Arrow-key fine control on the chip (keyboard parity with a slider).
-    dom::on_keydown(&chip, |e| {
-        let delta: i32 = match e.key().as_str() {
-            "ArrowUp" | "ArrowRight" => 5,
-            "ArrowDown" | "ArrowLeft" => -5,
-            _ => return,
-        };
-        e.prevent_default();
-        let next = crate::state::with(|s| (s.master_volume as i32 + delta).clamp(0, 100) as u8);
-        crate::state::with_mut(|s| s.master_volume = next);
-        crate::ws::send_msg(&ClientMsg::SetMasterVolume(next));
-        if let Some(el) = dom::get_el("stage-master-chip") {
-            dom::set_text(&el, &master_chip_label(next));
-            dom::set_attr(&el, "aria-valuenow", &next.to_string());
-            dom::set_attr(&el, "aria-valuetext", &format!("{next}%"));
-        }
+    let plus = dom::el("button", "btn btn-sm", Some("+"));
+    plus.set_id("stage-master-plus");
+    dom::set_attr(&plus, "aria-label", "Turn volume up");
+    dom::on_click(&plus, || {
+        let next = crate::state::with(|s| s.master_volume.saturating_add(5).min(100));
+        apply_master_volume(next);
     });
-    dom::append(&card, &chip);
+    let label = dom::el("span", "stage-master-label", Some(&master_chip_label(vol)));
+    label.set_id("stage-master-label");
+    dom::append(&row, &mute);
+    dom::append(&row, &minus);
+    dom::append(&row, &slider);
+    dom::append(&row, &plus);
+    dom::append(&row, &label);
+    dom::append(&card, &row);
 
     // Light scenes — one-tap LED ring presets (preserved exactly).
     let scenes_label = dom::el("div", "stat-label mb-8", Some("Lights"));
@@ -449,7 +491,33 @@ fn add_chip(parent: &web_sys::Element, text: &str) {
     dom::append(parent, &chip);
 }
 
-/// Caption for the Stage master-volume quick chip. Pure so it is unit-tested.
+fn apply_master_volume(next: u8) {
+    if next > 0 {
+        LAST_UNMUTED.with(|c| c.set(next));
+    }
+    crate::state::with_mut(|s| s.master_volume = next);
+    crate::ws::send_msg(&ClientMsg::SetMasterVolume(next));
+    refresh_master_row();
+}
+
+fn refresh_master_row() {
+    let v = crate::state::with(|s| s.master_volume);
+    if let Some(el) = dom::get_el("stage-master-slider") {
+        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            if input.value() != v.to_string() {
+                input.set_value(&v.to_string());
+            }
+        }
+    }
+    if let Some(el) = dom::get_el("stage-master-label") {
+        dom::set_text(&el, &master_chip_label(v));
+    }
+    if let Some(el) = dom::get_el("stage-master-mute") {
+        dom::set_text(&el, if v == 0 { "Unmute" } else { "Mute" });
+    }
+}
+
+/// Caption for the Stage master-volume row. Pure so it is unit-tested.
 fn master_chip_label(vol: u8) -> String {
     if vol == 0 {
         "Master muted".to_string()

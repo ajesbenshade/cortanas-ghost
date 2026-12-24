@@ -17,6 +17,9 @@ Environment=XDG_RUNTIME_DIR=/run/user/@UID@
 ExecStart=@HOME@/invoke-bridge/venv/bin/python server.py
 Restart=always
 RestartSec=5
+TimeoutStartSec=120
+StartLimitBurst=10
+StartLimitIntervalSec=120
 
 [Install]
 WantedBy=multi-user.target

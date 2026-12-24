@@ -56,6 +56,18 @@ jobs:
       - name: Lint (rustfmt + clippy)
         run: make lint
 
+  python:
+    name: Voice bridge tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install pytest pytest-asyncio httpx numpy fastapi websockets
+
+      - name: Run voice-bridge tests
+        run: make test-bridge
+
   app:
     name: Desktop app
     runs-on: ubuntu-latest

@@ -36,6 +36,29 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tracing::{debug, info, warn};
 
 #[cfg(target_os = "linux")]
+static VOICE_CLIENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Address of the connected Wyoming / nasa voice-bridge client, if any.
+pub fn voice_bridge_client() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        VOICE_CLIENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_voice_bridge_client(addr: Option<String>) {
+    *VOICE_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+}
+
+#[cfg(target_os = "linux")]
 const DEFAULT_PORT: u16 = 10700;
 #[cfg(target_os = "linux")]
 const DEFAULT_NAME: &str = "Invoke";
@@ -152,6 +175,7 @@ impl Subsystem for WyomingSubsystem {
                     match accept {
                         Ok((stream, addr)) => {
                             info!("Wyoming: client connected from {}", addr);
+                            set_voice_bridge_client(Some(addr.to_string()));
                             // Detect a half-open HA connection in ~35s instead of never.
                             set_tcp_keepalive(&stream);
                             let (read_half, write_half) = stream.into_split();
@@ -168,6 +192,7 @@ impl Subsystem for WyomingSubsystem {
                                 Ok(()) => info!("Wyoming: session ended normally"),
                                 Err(e) => warn!("Wyoming: session error: {}", e),
                             }
+                            set_voice_bridge_client(None);
                             // Recover owned resources for next session
                             self.trigger_rx = session.trigger_rx.take();
                             self.mic_rx = session.mic_rx.take();

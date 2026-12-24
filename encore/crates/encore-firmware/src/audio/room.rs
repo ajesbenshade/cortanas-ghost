@@ -129,6 +129,10 @@ fn save(value: &Saved) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn gains() -> encore_common::room::Curve {
+    *GAINS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn status() -> String {
     STATUS
         .get_or_init(|| Mutex::new("Ready".into()))

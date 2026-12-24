@@ -25,11 +25,11 @@ pub fn ensure_certs(device_name: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     load(device_name, Check::Everything)
 }
 
-/// Look at the certificate dates again, once the clock has been set and then daily.
-/// Unlike `ensure_certs` it ignores hostname and IP changes, so a DHCP change alone
-/// does not rewrite the certificate files.
+/// Recheck certificate dates and local identity. A DHCP or WireGuard address
+/// change rewrites the server certificate so LAN and VPN IP SANs stay current.
+/// The CA is left alone unless its own dates are wrong.
 pub fn renew_certs(device_name: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    load(device_name, Check::DatesOnly)
+    load(device_name, Check::Everything)
 }
 
 fn load(device_name: &str, check: Check) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
@@ -41,7 +41,7 @@ fn load(device_name: &str, check: Check) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> 
 }
 
 /// Detect all non-loopback IPv4 addresses on the system.
-pub(super) fn detect_local_ips() -> Vec<IpAddr> {
+pub(crate) fn detect_local_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
 
     // Parse /proc/net/fib_trie for local IPs (Linux-specific, most reliable)
@@ -66,25 +66,49 @@ pub(super) fn detect_local_ips() -> Vec<IpAddr> {
         }
     }
 
+    // Always advertise the USB gadget and setup AP addresses so a client that
+    // reaches the speaker on those links can match the certificate.
+    for fixed in ["10.55.55.1", "192.168.43.1"] {
+        if let Ok(ip) = fixed.parse::<IpAddr>() {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+
     ips
+}
+
+fn read_ca_pem() -> Option<Vec<u8>> {
+    let runtime = Path::new(TLS_DIR).join(certstore::CA_CERT_FILE);
+    if let Ok(data) = std::fs::read(&runtime) {
+        if !data.is_empty() {
+            return Some(data);
+        }
+    }
+    // Fallback identity has no separate CA file; serve the build cert so a
+    // client can still download *something* named /ca.crt during recovery.
+    let fallback = Path::new(super::fallback::BUILD_PAIR_DIR).join("cert.pem");
+    std::fs::read(fallback).ok().filter(|data| !data.is_empty())
 }
 
 /// HTTP handler: serve CA certificate for download.
 pub async fn ca_cert_handler() -> impl IntoResponse {
-    match std::fs::read(Path::new(TLS_DIR).join(certstore::CA_CERT_FILE)) {
-        Ok(data) => (
+    match read_ca_pem() {
+        Some(data) => (
             [
-                (header::CONTENT_TYPE, "application/x-pem-file"),
+                // iOS profile installers accept PEM when the type is a CA cert.
+                (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
                 (
                     header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"encore-ca.crt\"",
+                    "attachment; filename=\"invoke-local-ca.crt\"",
                 ),
                 (header::CACHE_CONTROL, "no-cache"),
             ],
             data,
         )
             .into_response(),
-        Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
     }
 }
 

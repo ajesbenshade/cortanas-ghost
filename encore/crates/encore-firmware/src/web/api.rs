@@ -112,6 +112,75 @@ pub async fn system_handler() -> Json<Value> {
     }))
 }
 
+/// GET /api/status — compact live snapshot for the dashboard and companion.
+pub async fn status_handler() -> Json<Value> {
+    debug!("API: /api/status");
+    let cfg = EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH)).unwrap_or_default();
+    let ca_available = std::path::Path::new("/lsync/encore/tls/ca.pem").exists();
+
+    #[cfg(target_os = "linux")]
+    let bluetooth = crate::bluetooth::snapshot();
+    #[cfg(not(target_os = "linux"))]
+    let bluetooth: Option<encore_common::protocol::BtStatus> = None;
+
+    #[cfg(target_os = "linux")]
+    let vpn_connected = crate::vpn::is_connected();
+    #[cfg(not(target_os = "linux"))]
+    let vpn_connected = false;
+
+    #[cfg(target_os = "linux")]
+    let music = crate::music::current();
+    #[cfg(not(target_os = "linux"))]
+    let music = serde_json::json!({});
+
+    #[cfg(target_os = "linux")]
+    let room = json!({
+        "status": crate::audio::room::status(),
+        "gains": crate::audio::room::gains(),
+        "active": crate::audio::room::active(),
+    });
+    #[cfg(not(target_os = "linux"))]
+    let room = json!({ "status": "unavailable", "gains": [0,0,0,0,0,0,0,0,0], "active": false });
+
+    let voice_client = crate::wyoming::voice_bridge_client();
+    Json(json!({
+        "firmware": encore_common::VERSION,
+        "group_enabled": cfg.group.enabled,
+        "group_name": cfg.group.group_name,
+        "vpn_enabled": cfg.vpn.enabled,
+        "vpn_connected": vpn_connected,
+        "vpn_endpoint": cfg.vpn.peer_endpoint,
+        "bluetooth": bluetooth,
+        "music": music,
+        "room": room,
+        "voice_bridge": {
+            "connected": voice_client.is_some(),
+            "client": voice_client,
+        },
+        "tls": {
+            "ca_available": ca_available,
+            "ca_path": "/ca.crt",
+        },
+    }))
+}
+
+/// GET /api/room — room-calibration status and stored curve.
+pub async fn room_handler() -> Json<Value> {
+    debug!("API: /api/room");
+    #[cfg(target_os = "linux")]
+    {
+        Json(json!({
+            "status": crate::audio::room::status(),
+            "gains": crate::audio::room::gains(),
+            "active": crate::audio::room::active(),
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Json(json!({ "status": "unavailable", "gains": [0,0,0,0,0,0,0,0,0], "active": false }))
+    }
+}
+
 /// Config keys that hold secrets. Never returned by GET /api/config, and
 /// preserved from the on-disk config when a POST omits or blanks them.
 const SECRET_KEYS: &[(&str, &str)] = &[
