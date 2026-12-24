@@ -11,7 +11,7 @@ struct ProvisionProgress: View {
         guard let value = central.result, value.ssid == nil || value.ssid == ssid else { return nil }
         return value
     }
-    private var joined: Bool { result?.status == .connected }
+    private var joined: Bool { result?.status == .connected || result?.status == .saved }
     private var vpn: Bool {
         result?.vpnConnected == true ||
         (central.status?.wifiSSID == ssid && central.status?.vpnConnected == true)

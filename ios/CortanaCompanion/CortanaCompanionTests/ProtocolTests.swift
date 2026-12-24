@@ -54,7 +54,8 @@ final class ProtocolTests: XCTestCase {
         for json in [
             #"{"v":1,"status":"idle"}"#,
             #"{"v":1,"status":"connecting","ssid":"iPhone","ip":null}"#,
-            #"{"v":1,"status":"connected","ssid":"iPhone","ip":"172.20.10.3","mode":"fallback","vpn_connected":false}"#
+            #"{"v":1,"status":"connected","ssid":"iPhone","ip":"172.20.10.3","mode":"fallback","vpn_connected":false}"#,
+            #"{"v":1,"status":"saved","ssid":"iPhone","ip":"172.20.10.3","mode":"fallback","vpn_connected":false}"#
         ] { try roundTrip(ProvisionResult.self, json) }
     }
 

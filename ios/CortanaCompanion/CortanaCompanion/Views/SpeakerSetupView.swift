@@ -47,9 +47,11 @@ struct SpeakerSetupView: View {
                 }
             }
             .onChange(of: scene) { if $0 == .active { central.refreshStatus() } }
+            .onChange(of: central.status?.ip) { _ in rememberSpeaker() }
+            .onAppear { rememberSpeaker() }
             .sheet(item: $choice) { ConnectSheet(choice: $0, store: store) }
             .sheet(isPresented: $help) { HotspotHelp() }
-            .fullScreenCover(item: $dashboard) { $0.ignoresSafeArea() }
+            .fullScreenCover(item: $dashboard) { $0 }
             .confirmationDialog("Remove \(removing?.ssid ?? "") from Keychain?",
                 isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                 titleVisibility: .visible, presenting: removing) { preset in
@@ -73,11 +75,13 @@ struct SpeakerSetupView: View {
                 }
                 if let url = status.dashboardURL {
                     NavigationLink { SpeakerControls(url: url) } label: {
-                        Label("Controls and room tuning", systemImage: "waveform").frame(minHeight: 44)
-                    }
-                    Button { dashboard = Dashboard(url: url) } label: {
-                        Label("Open Dashboard", systemImage: "slider.horizontal.3").frame(maxWidth: .infinity)
+                        Label("Speaker Controls", systemImage: "waveform").frame(maxWidth: .infinity)
                     }.primaryAction()
+                    Button { dashboard = Dashboard(url: url) } label: {
+                        Label("Open Web Dashboard", systemImage: "slider.horizontal.3").frame(minHeight: 44)
+                    }
+                    Text("Opens in the app and trusts this speaker’s local certificate.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     HStack {
                         ForEach(["Sound", "Lights", "Settings"], id: \.self) { page in
                             Button(page) {
@@ -208,5 +212,13 @@ private struct Details: View {
             Spacer()
             Text(value ?? "—").textSelection(.enabled)
         }.font(.footnote).padding(.top, 10)
+    }
+}
+
+extension SpeakerSetupView {
+    fileprivate func rememberSpeaker() {
+        guard let status, let url = status.dashboardURL, let host = SpeakerAddress.host(of: url) else { return }
+        SavedSpeakers.shared.upsert(host: host, name: status.deviceName)
+        SpeakerShare.remember(url: url, name: status.deviceName)
     }
 }

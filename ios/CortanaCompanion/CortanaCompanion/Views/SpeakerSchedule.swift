@@ -9,6 +9,7 @@ private struct ScheduledItem: Decodable, Identifiable {
 }
 
 struct SpeakerSchedule: View {
+    @StateObject private var credentials = KeychainStore(service: "com.cortanasghost.companion.bridge")
     @State private var host = ""
     @State private var token = ""
     @State private var items: [ScheduledItem] = []
@@ -21,20 +22,26 @@ struct SpeakerSchedule: View {
     @State private var busy = false
     @State private var status = ""
     @State private var connected = false
+    @State private var showConnection = true
     @State private var removing: ScheduledItem?
 
     var body: some View {
         Form {
-            Section("Voice bridge") {
-                TextField("Bridge host and port", text: $host)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .onChange(of: host) { _ in token = ""; connected = false; items = [] }
-                SecureField("Bridge token", text: $token)
-                    .onChange(of: token) { _ in connected = false; items = [] }
-                Button(connected ? "Refresh" : "Connect over HTTPS") { request() }
-                    .disabled(host.isEmpty || token.isEmpty)
+            Section {
+                DisclosureGroup("Bridge connection", isExpanded: $showConnection) {
+                    TextField("Bridge host and port", text: $host)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .onChange(of: host) { _ in connected = false; items = [] }
+                    SecureField("Bridge token", text: $token)
+                        .onChange(of: token) { _ in connected = false; items = [] }
+                    Button(connected ? "Refresh" : "Connect") { request() }
+                        .disabled(host.isEmpty || token.isEmpty)
+                    Text("On home Wi-Fi use 192.168.1.120:8765. HTTPS is used when you enter a trusted hostname.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if busy { ProgressView() }
                 if !status.isEmpty { Text(status).font(.footnote) }
+                if let problem = credentials.problem { Text(problem).font(.footnote).foregroundStyle(.red) }
             }
             if connected {
                 Section("Coming up") {
@@ -77,6 +84,7 @@ struct SpeakerSchedule: View {
                 }
             }
         }.disabled(busy).navigationTitle("Schedule")
+            .onAppear(perform: restore)
             .alert(item: $removing) { item in
                 Alert(title: Text("Cancel this \(item.kind)?"), primaryButton: .destructive(Text("Remove")) {
                     request(["action":"cancel","ident":item.id])
@@ -84,9 +92,17 @@ struct SpeakerSchedule: View {
             }
     }
 
+    private func restore() {
+        credentials.reload()
+        if let saved = credentials.presets.first {
+            host = saved.ssid
+            token = saved.password
+            if !host.isEmpty && !token.isEmpty { request() }
+        }
+    }
+
     private func request(_ body: [String: Any]? = nil) {
-        guard !busy, host.allSatisfy({ $0.isLetter || $0.isNumber || ".-:".contains($0) }),
-              let url = URL(string: "https://"+host+"/v1/schedule"), url.host != nil else {
+        guard !busy, let url = BridgeAddress.parse(host) else {
             status = "Enter a hostname and optional port."; return
         }
         busy = true
@@ -94,20 +110,28 @@ struct SpeakerSchedule: View {
         Task {
             defer { busy = false }
             do {
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
                 req.setValue("Bearer "+token, forHTTPHeaderField: "Authorization")
                 if let body {
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.httpBody = try JSONSerialization.data(withJSONObject: body)
                 }
-                let (bytes, response) = try await SpeakerTrust.session.data(for: req)
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                    status = "Check the bridge token, date and schedule details."; return
+                let (bytes, response) = try await SpeakerTrust.bridgeSession.data(for: req)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200 else {
+                    status = code == 401 ? "Bridge token didn't match." : "Check the bridge token, date and schedule details."
+                    return
                 }
                 items = try JSONDecoder().decode([ScheduledItem].self, from: bytes)
                 connected = true
-            } catch { status = error.localizedDescription }
+                showConnection = false
+                credentials.store(TravelPreset(ssid: host, password: token))
+            } catch {
+                status = (error as? URLError)?.code == .timedOut
+                    ? "Can't reach the voice bridge. Check that you're on home Wi-Fi or WireGuard."
+                    : error.localizedDescription
+            }
         }
     }
 }
