@@ -15,9 +15,10 @@ use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use encore_common::protocol::SubsystemState;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 pub const DEFAULT_PORT: u16 = 10710;
@@ -35,113 +36,302 @@ pub struct NetAudioSubsystem {
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
 }
 
+/// Why a sender session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeEnd {
+    Disconnected,
+    Preempted,
+    Shutdown,
+}
+
+/// In-flight sender. Dropping `preempt` also asks the session to stop.
+struct ActiveSession {
+    preempt: oneshot::Sender<()>,
+    join: JoinHandle<ServeEnd>,
+}
+
+impl ActiveSession {
+    async fn stop(self) -> ServeEnd {
+        let _ = self.preempt.send(());
+        match self.join.await {
+            Ok(end) => end,
+            Err(e) => {
+                warn!("NetAudio: session task failed: {}", e);
+                ServeEnd::Disconnected
+            }
+        }
+    }
+}
+
 impl NetAudioSubsystem {
     pub fn new(slot: Arc<MixerSlot>, port: Option<u16>) -> Self {
-        Self { port: port.unwrap_or(DEFAULT_PORT), slot, group_cmd_tx: None }
+        Self {
+            port: port.unwrap_or(DEFAULT_PORT),
+            slot,
+            group_cmd_tx: None,
+        }
     }
 
     pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
         self.group_cmd_tx = Some(tx);
     }
 
-    fn notify_group(&self, playing: bool) {
-        if let Some(ref tx) = self.group_cmd_tx {
-            let cmd = if playing {
-                crate::group::GroupCmd::LocalAudioStarted { source: "netaudio".into() }
-            } else {
-                crate::group::GroupCmd::LocalAudioStopped { source: "netaudio".into() }
-            };
-            let _ = tx.try_send(cmd);
-        }
+    fn spawn_session(
+        &self,
+        stream: tokio::net::TcpStream,
+        shutdown: broadcast::Receiver<()>,
+    ) -> ActiveSession {
+        let (preempt, preempt_rx) = oneshot::channel();
+        let slot = self.slot.clone();
+        let group_cmd_tx = self.group_cmd_tx.clone();
+        let join = tokio::spawn(async move {
+            serve_connection(stream, slot, group_cmd_tx, shutdown, preempt_rx).await
+        });
+        ActiveSession { preempt, join }
     }
 
-    /// Serve one sender until it disconnects. Returns Ok(true) on shutdown.
-    async fn serve(
+    async fn accept_loop(
         &self,
-        mut stream: tokio::net::TcpStream,
-        ctx: &mut SubsystemContext,
-    ) -> Result<bool> {
-        stream.set_nodelay(true).ok();
-        self.slot.clear();
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut carry: Vec<u8> = Vec::with_capacity(4);
-        let mut playing = false;
+        listener: tokio::net::TcpListener,
+        mut ctx: SubsystemContext,
+    ) -> Result<()> {
+        let mut session: Option<ActiveSession> = None;
         loop {
-            let read = tokio::select! {
-                r = tokio::time::timeout(IDLE_AFTER, stream.read(&mut buf)) => r,
-                _ = ctx.shutdown.recv() => return Ok(true),
-            };
-            let n = match read {
-                Err(_) => {
-                    // Sender is quiet (music paused): let the buffer finish, go idle.
-                    if playing {
-                        self.drain().await;
-                        playing = false;
-                        crate::music::set_streaming(false);
-                        self.notify_group(false);
-                        info!("NetAudio: idle");
+            tokio::select! {
+                _ = ctx.shutdown.recv() => {
+                    if let Some(active) = session.take() {
+                        let _ = active.stop().await;
                     }
-                    continue;
-                }
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    warn!("NetAudio: read error: {}", e);
                     break;
                 }
-            };
-            carry.extend_from_slice(&buf[..n]);
-            let usable = carry.len() / 4 * 4; // whole stereo frames only
-            // Music source volume (dashboard slider), applied in 24.8 fixed point.
-            let gain = crate::music::VOLUME.load(std::sync::atomic::Ordering::Relaxed) as i64 * 256 / 100;
-            let samples: Vec<i32> = carry[..usable]
-                .chunks_exact(2)
-                .map(|c| (((i16::from_le_bytes([c[0], c[1]]) as i64) << 16) * gain >> 8) as i32)
-                .collect();
-            carry.drain(..usable);
-
-            let mut off = 0;
-            while off < samples.len() {
-                off += self.slot.push(&samples[off..]);
-                if !playing && self.slot.available() >= PREBUFFER {
-                    self.slot.set_active(true);
-                    playing = true;
-                    crate::music::set_streaming(true);
-                    self.notify_group(true);
-                    info!("NetAudio: playing");
-                }
-                if off < samples.len() {
-                    // Ring full: the sender is ahead of real time. Wait for room
-                    // (this is what paces a sender that sends faster than playback).
-                    if !playing {
-                        self.slot.set_active(true);
-                        playing = true;
-                        crate::music::set_streaming(true);
-                        self.notify_group(true);
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, addr)) => {
+                            info!("NetAudio: sender connected from {}", addr);
+                            ctx.health.inc_msg();
+                            if let Some(active) = session.take() {
+                                info!("NetAudio: replacing previous sender");
+                                if active.stop().await == ServeEnd::Shutdown {
+                                    break;
+                                }
+                            }
+                            session = Some(self.spawn_session(stream, ctx.shutdown.resubscribe()));
+                        }
+                        Err(e) => warn!("NetAudio: accept error: {}", e),
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                ended = async {
+                    (&mut session.as_mut().unwrap().join).await
+                }, if session.is_some() => {
+                    session = None;
+                    match ended {
+                        Ok(ServeEnd::Shutdown) => break,
+                        Ok(ServeEnd::Disconnected) | Ok(ServeEnd::Preempted) => {
+                            info!("NetAudio: sender disconnected");
+                        }
+                        Err(e) => warn!("NetAudio: session task failed: {}", e),
+                    }
                 }
             }
-        }
-        if playing {
-            self.drain().await;
-            crate::music::set_streaming(false);
-            self.notify_group(false);
-        }
-        Ok(false)
-    }
-
-    /// Let buffered audio play out (up to 3 s), then mark the input inactive.
-    async fn drain(&self) {
-        for _ in 0..150 {
-            if self.slot.available() == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         self.slot.set_active(false);
         self.slot.clear();
+        Ok(())
     }
+}
+
+fn notify_group(group_cmd_tx: &Option<mpsc::Sender<crate::group::GroupCmd>>, playing: bool) {
+    if let Some(tx) = group_cmd_tx {
+        let cmd = if playing {
+            crate::group::GroupCmd::LocalAudioStarted {
+                source: "netaudio".into(),
+            }
+        } else {
+            crate::group::GroupCmd::LocalAudioStopped {
+                source: "netaudio".into(),
+            }
+        };
+        let _ = tx.try_send(cmd);
+    }
+}
+
+/// Enable TCP keepalive so a silently dead sender (half-open: the peer vanished
+/// with no FIN/RST — e.g. a WireGuard tunnel drop) is detected by the kernel
+/// within ~35s. A new connection on port 10710 still takes over immediately;
+/// keepalive is only defense-in-depth for the idle case.
+#[cfg(target_os = "linux")]
+fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let on: libc::c_int = 1;
+    let idle: libc::c_int = 20; // begin probing after 20s idle
+    let intvl: libc::c_int = 5; // probe every 5s
+    let cnt: libc::c_int = 3; // drop after 3 missed probes (~35s total)
+    let set = |level: libc::c_int, name: libc::c_int, val: &libc::c_int| unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            val as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_tcp_keepalive(_stream: &tokio::net::TcpStream) {}
+
+fn stop_playback(
+    slot: &MixerSlot,
+    group_cmd_tx: &Option<mpsc::Sender<crate::group::GroupCmd>>,
+    playing: bool,
+) {
+    slot.set_active(false);
+    slot.clear();
+    if playing {
+        crate::music::set_streaming(false);
+        notify_group(group_cmd_tx, false);
+    }
+}
+
+/// Serve one sender until it disconnects, is replaced, or the subsystem shuts down.
+async fn serve_connection(
+    mut stream: tokio::net::TcpStream,
+    slot: Arc<MixerSlot>,
+    group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    mut shutdown: broadcast::Receiver<()>,
+    mut preempt: oneshot::Receiver<()>,
+) -> ServeEnd {
+    stream.set_nodelay(true).ok();
+    set_tcp_keepalive(&stream);
+    slot.clear();
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut carry: Vec<u8> = Vec::with_capacity(4);
+    let mut playing = false;
+    loop {
+        let read = tokio::select! {
+            biased;
+            _ = &mut preempt => {
+                stop_playback(&slot, &group_cmd_tx, playing);
+                return ServeEnd::Preempted;
+            }
+            _ = shutdown.recv() => {
+                stop_playback(&slot, &group_cmd_tx, playing);
+                return ServeEnd::Shutdown;
+            }
+            r = tokio::time::timeout(IDLE_AFTER, stream.read(&mut buf)) => r,
+        };
+        let n = match read {
+            Err(_) => {
+                // Sender is quiet (music paused): let the buffer finish, go idle.
+                if playing {
+                    match drain(&slot, &mut shutdown, &mut preempt).await {
+                        ServeEnd::Disconnected => {
+                            playing = false;
+                            crate::music::set_streaming(false);
+                            notify_group(&group_cmd_tx, false);
+                            info!("NetAudio: idle");
+                        }
+                        end => {
+                            stop_playback(&slot, &group_cmd_tx, true);
+                            return end;
+                        }
+                    }
+                }
+                continue;
+            }
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                warn!("NetAudio: read error: {}", e);
+                break;
+            }
+        };
+        carry.extend_from_slice(&buf[..n]);
+        let usable = carry.len() / 4 * 4; // whole stereo frames only
+                                          // Music source volume (dashboard slider), applied in 24.8 fixed point.
+        let gain =
+            crate::music::VOLUME.load(std::sync::atomic::Ordering::Relaxed) as i64 * 256 / 100;
+        let samples: Vec<i32> = carry[..usable]
+            .chunks_exact(2)
+            .map(|c| ((((i16::from_le_bytes([c[0], c[1]]) as i64) << 16) * gain) >> 8) as i32)
+            .collect();
+        carry.drain(..usable);
+
+        let mut off = 0;
+        while off < samples.len() {
+            off += slot.push(&samples[off..]);
+            if !playing && slot.available() >= PREBUFFER {
+                slot.set_active(true);
+                playing = true;
+                crate::music::set_streaming(true);
+                notify_group(&group_cmd_tx, true);
+                info!("NetAudio: playing");
+            }
+            if off < samples.len() {
+                // Ring full: the sender is ahead of real time. Wait for room
+                // (this is what paces a sender that sends faster than playback).
+                if !playing {
+                    slot.set_active(true);
+                    playing = true;
+                    crate::music::set_streaming(true);
+                    notify_group(&group_cmd_tx, true);
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut preempt => {
+                        stop_playback(&slot, &group_cmd_tx, playing);
+                        return ServeEnd::Preempted;
+                    }
+                    _ = shutdown.recv() => {
+                        stop_playback(&slot, &group_cmd_tx, playing);
+                        return ServeEnd::Shutdown;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        }
+    }
+    if playing {
+        match drain(&slot, &mut shutdown, &mut preempt).await {
+            ServeEnd::Disconnected => {
+                crate::music::set_streaming(false);
+                notify_group(&group_cmd_tx, false);
+            }
+            end => {
+                stop_playback(&slot, &group_cmd_tx, true);
+                return end;
+            }
+        }
+    }
+    ServeEnd::Disconnected
+}
+
+/// Let buffered audio play out (up to 3 s), then mark the input inactive.
+/// A new sender or subsystem shutdown aborts the drain immediately.
+async fn drain(
+    slot: &MixerSlot,
+    shutdown: &mut broadcast::Receiver<()>,
+    preempt: &mut oneshot::Receiver<()>,
+) -> ServeEnd {
+    for _ in 0..150 {
+        if slot.available() == 0 {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut *preempt => return ServeEnd::Preempted,
+            _ = shutdown.recv() => return ServeEnd::Shutdown,
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+    slot.set_active(false);
+    slot.clear();
+    ServeEnd::Disconnected
 }
 
 #[async_trait::async_trait]
@@ -150,7 +340,7 @@ impl Subsystem for NetAudioSubsystem {
         "netaudio"
     }
 
-    async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
+    async fn run(&mut self, ctx: SubsystemContext) -> Result<()> {
         ctx.health.set_state(SubsystemState::Running);
         let socket = tokio::net::TcpSocket::new_v4().context("create NetAudio socket")?;
         socket.set_reuseaddr(true).ok();
@@ -159,25 +349,7 @@ impl Subsystem for NetAudioSubsystem {
             .context("bind NetAudio TCP")?;
         let listener = socket.listen(4).context("listen NetAudio TCP")?;
         info!("NetAudio: listening on port {}", self.port);
-
-        loop {
-            let accepted = tokio::select! {
-                a = listener.accept() => a,
-                _ = ctx.shutdown.recv() => break,
-            };
-            match accepted {
-                Ok((stream, addr)) => {
-                    info!("NetAudio: sender connected from {}", addr);
-                    ctx.health.inc_msg();
-                    if self.serve(stream, &mut ctx).await? {
-                        break;
-                    }
-                    info!("NetAudio: sender disconnected");
-                }
-                Err(e) => warn!("NetAudio: accept error: {}", e),
-            }
-        }
-        self.slot.set_active(false);
-        Ok(())
+        self.accept_loop(listener, ctx).await
     }
 }
+
